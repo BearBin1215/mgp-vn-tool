@@ -1,6 +1,6 @@
 //! VNDB（kana JSON API）数据源模块。
 //!
-//! 查询会社（producer）基本信息与开发作品列表，返回结构化数据供前端渲染 wikitext。
+//! 查询会社（producer）资料和开发作品，供会社条目生成使用。
 
 use std::time::Duration;
 
@@ -11,36 +11,40 @@ use crate::error::ToolError;
 
 /// VNDB 单部作品（原名、中文名、发行日期、VN id、关联关系）
 #[derive(Debug, Clone, Serialize)]
-pub struct VndbWork {
+pub(crate) struct VndbWork {
     pub original_title: String,
     pub chinese_title: Option<String>,
     pub date: Option<String>,
-    /// VN id（如 "v32269"），用于前端关联层级判定
+    /// 作品关联引用的 VN ID，例如 `v32269`。
     pub id: String,
     /// 与其他 VN 的关联（relation 类型 + 目标 VN id）
+    #[serde(skip_serializing)]
     pub relations: Vec<VndbApiRelation>,
 }
 
-/// VNDB producer（制作组织）信息（前端渲染 wikitext 所需）
+/// VNDB producer（制作组织）信息（渲染 wikitext 所需）
 #[derive(Debug, Clone, Serialize)]
-struct VndbProducer {
-    id: u64,
-    name: String,
-    aliases: Vec<String>,
-    description: String,
+pub(crate) struct VndbProducer {
+    pub(crate) id: u64,
+    pub(crate) name: String,
+    pub(crate) aliases: Vec<String>,
+    #[serde(skip_serializing)]
+    pub(crate) description: String,
     /// 官方网站
-    official_website: Option<String>,
+    pub(crate) official_website: Option<String>,
     /// X（原 Twitter）链接
-    twitter: Option<String>,
+    #[serde(skip_serializing)]
+    pub(crate) twitter: Option<String>,
     /// YouTube 链接
-    youtube: Option<String>,
+    #[serde(skip_serializing)]
+    pub(crate) youtube: Option<String>,
 }
 
 /// VNDB producer 查询结果（制作组织信息 + 开发作品列表）
-#[derive(Debug, Clone, Serialize)]
-pub struct VndbProducerData {
-    producer: VndbProducer,
-    galgames: Vec<VndbWork>,
+#[derive(Debug, Clone)]
+pub(crate) struct VndbProducerData {
+    pub(crate) producer: VndbProducer,
+    pub(crate) galgames: Vec<VndbWork>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -51,8 +55,8 @@ struct VndbApiTitle {
 }
 
 /// VNDB VN 间的关联关系项
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct VndbApiRelation {
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct VndbApiRelation {
     /// 关联类型：orig(原作)/preq(前传)/seq(续作)/set(同世界观)/fan(fan disc) 等
     pub relation: String,
     /// 目标 VN id（如 "v32269"）
@@ -112,9 +116,8 @@ pub struct VndbProducerSearchItem {
     pub ty: Option<String>,
 }
 
-/// 根据 VNDB producer id 查询制作组织信息与开发作品列表
-#[tauri::command]
-pub async fn query_vndb_producer(producer_id: u64) -> Result<VndbProducerData, ToolError> {
+/// 查询制作组织信息与开发作品列表，供生成流程复用
+pub(crate) async fn fetch_producer_data(producer_id: u64) -> Result<VndbProducerData, ToolError> {
     let client = crate::http::build_client(Duration::from_secs(30))?;
     let producer = fetch_vndb_producer(&client, producer_id).await?;
     let galgames = fetch_vndb_galgames(&client, producer_id).await?;

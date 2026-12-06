@@ -1,12 +1,7 @@
-//! 应用设置读取，统一从 Tauri Store 读取 settings.json
+//! 应用设置保存在用户配置目录的 settings.json 中。
 //!
-//! 配置文件的解析路径作为前后端共享的单一来源：
-//! 本模块的 [`config_file_path`] 负责把文件名解析到「用户配置目录（appConfigDir）」下的绝对路径，
-//! 前端通过 [`config_file_path_command`] 命令取得同一路径后再 `Store.load`。
-//!
-//! 这样前端写入与后端读取必定命中同一文件，
-//! 避免任何一方改用相对文件名时被插件按 `BaseDirectory::AppData` 解析到另一个目录：
-//! 在 Linux 下 `~/.config` 与 `~/.local/share` 不同，会导致前端写入的设置后端读不到。
+//! Tauri Store 会把相对路径解析到应用数据目录。Linux 上应用数据目录与配置目录
+//! 分开，因此前后端都用 [`settings_path`] 取得绝对路径。
 use std::path::PathBuf;
 
 use serde_json::json;
@@ -15,10 +10,7 @@ use tauri_plugin_store::StoreExt;
 
 use crate::error::ToolError;
 
-/// 把配置文件名解析为用户配置目录下的绝对路径
-///
-/// 所有需要读写配置文件的代码（前端经命令、后端经 [`store`]）都应通过此处取得路径，
-/// 以保证前后端读写同一个文件。
+/// 解析用户配置目录中的文件路径。
 pub fn config_file_path(app: &tauri::AppHandle, filename: &str) -> Result<PathBuf, ToolError> {
     let config_dir = app.path().app_config_dir().map_err(|e| {
         ToolError::new(
@@ -30,22 +22,21 @@ pub fn config_file_path(app: &tauri::AppHandle, filename: &str) -> Result<PathBu
     Ok(config_dir.join(filename))
 }
 
-/// 前端调用：取得配置文件的绝对路径（用于传给 `Store.load`）
+fn settings_path(app: &tauri::AppHandle) -> Result<PathBuf, ToolError> {
+    config_file_path(app, "settings.json")
+}
+
+/// 提供给前端 `Store.load` 的设置文件路径。
 #[tauri::command]
-pub fn config_file_path_command(
-    app: tauri::AppHandle,
-    filename: String,
-) -> Result<String, ToolError> {
-    Ok(config_file_path(&app, &filename)?
-        .to_string_lossy()
-        .into_owned())
+pub fn settings_store_path(app: tauri::AppHandle) -> Result<PathBuf, ToolError> {
+    settings_path(&app)
 }
 
 /// 获取 settings.json 的 Store 实例
 pub fn store(
     app: &tauri::AppHandle,
 ) -> Result<std::sync::Arc<tauri_plugin_store::Store<tauri::Wry>>, ToolError> {
-    let path = config_file_path(app, "settings.json")?;
+    let path = settings_path(app)?;
     app.store(path).map_err(|e| {
         ToolError::new(
             "settings_store_unavailable",

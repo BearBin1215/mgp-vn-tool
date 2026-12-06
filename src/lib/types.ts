@@ -15,6 +15,3 @@ export function isErogamescapeUrl(value: unknown): value is ErogamescapeUrl {
 
 /** 萌百域名 */
 export type MoegirlHost = 'zh.moegirl.org.cn' | 'mzh.moegirl.org.cn';
-
-/** 萌百请求传参 */
-export type ApiParams = Record<string, string | number | boolean | string[] | number[] | undefined>;

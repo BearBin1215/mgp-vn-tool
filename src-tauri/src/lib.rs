@@ -1,12 +1,13 @@
+mod articles;
 mod bangumi;
 mod erogamescape;
 mod error;
-mod feishu;
+mod generate;
 mod http;
 mod locale;
 mod moegirl;
-mod moegirl_query;
 mod settings;
+mod text;
 mod vndb;
 
 use tauri::window::Color;
@@ -31,27 +32,24 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_store::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
-            settings::config_file_path_command,
+            settings::settings_store_path,
             locale::detect_ui_language_command,
-            moegirl::moegirl_request,
+            moegirl::moegirl_session,
             moegirl::moegirl_login,
-            moegirl::moegirl_check_login,
             moegirl::moegirl_logout,
-            moegirl_query::moegirl_query_page_info,
-            moegirl_query::moegirl_query_page_data,
-            moegirl_query::moegirl_query_log_events,
-            moegirl_query::moegirl_query_page_wikitexts,
-            feishu::feishu_fetch_sheet,
-            feishu::feishu_append_rows,
+            moegirl::query::moegirl_query_cv_index,
+            articles::load_articles,
+            articles::refresh_articles,
+            articles::check_new_articles,
+            articles::append_articles,
+            articles::verify_article_append,
+            generate::company::generate_company,
+            generate::cv::generate_cv,
+            generate::work::generate_work,
             erogamescape::check_connectivity,
-            erogamescape::query_creator_works,
             erogamescape::search_creators,
             erogamescape::search_games,
-            erogamescape::query_work_detail,
-            erogamescape::query_work_music_detail,
-            vndb::query_vndb_producer,
             vndb::search_vndb_producers,
-            bangumi::query_bangumi_company,
             bangumi::search_bangumi_persons,
         ])
         .setup(|app| {

@@ -17,16 +17,17 @@ export default defineConfig(({ command }) => ({
       '@': path.resolve(import.meta.dirname, 'src'),
     },
   },
-  css: {
-    devSourcemap: true,
-  },
 
   build: {
     chunkSizeWarningLimit: 4096,
   },
+  dev: {
+    sourcemap: {
+      css: true,
+    }
+  },
   // 防止 Vite 遮挡 Rust 错误信息
   clearScreen: false,
-  // Tauri 要求固定端口，端口不可用时构建失败
   server: {
     port: 1420,
     strictPort: true,

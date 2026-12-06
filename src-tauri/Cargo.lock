@@ -2423,13 +2423,15 @@ dependencies = [
 
 [[package]]
 name = "mgp-vn-tool"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "cookie_store",
  "futures-util",
+ "indexmap 2.14.0",
  "keyring",
  "log",
+ "regex",
  "reqwest",
  "reqwest_cookie_store",
  "scraper",
@@ -2444,6 +2446,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-store",
  "tauri-plugin-window-state",
+ "tempfile",
  "tokio",
  "urlencoding",
 ]

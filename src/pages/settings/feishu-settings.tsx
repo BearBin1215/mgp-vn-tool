@@ -28,7 +28,7 @@ export default function FeishuSettings() {
   return (
     <Card ref={cardRef} title={t('飞书')}>
       <div className='flex flex-col gap-4'>
-        <SettingItem label='Galgame 统计表 App ID' description={t('飞书开放平台应用 App ID（找阿熊拿）')}>
+        <SettingItem label={t('Galgame 统计表 App ID')} description={t('飞书开放平台应用 App ID（找阿熊拿）')}>
           <Input
             className='w-60!'
             value={appIdDraft}

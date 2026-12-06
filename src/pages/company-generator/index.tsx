@@ -17,63 +17,18 @@ import EmptyPlaceholder from '@/components/empty-placeholder';
 import HelpButton from '@/components/help-button';
 import EmptyArticleWarning from '@/components/empty-article-warning';
 import SearchInput, { type SearchInputHandle, type SearchInputOption } from '@/components/search-input';
-import { queryVndbProducer, searchVndbProducers, type VndbProducerData, type VndbWork } from '@/api/vndb';
+import { searchVndbProducers } from '@/api/vndb';
+import { searchBangumiPersons, type BangumiPersonSearchResult } from '@/api/bangumi';
 import {
-  queryBangumiCompany,
-  searchBangumiPersons,
-  type BangumiCompanyData,
-  type BangumiPersonSearchResult,
+  generateCompany,
   type BangumiWork,
-} from '@/api/bangumi';
-import { fetchPageInfo, type PageInfo } from '@/api/moegirl';
+  type CompanyData,
+  type VndbWork,
+} from '@/api/generate';
 import { useArticleStore } from '@/stores/article-store';
-import { buildGameArticleMap } from '@/utils/article-map';
 import { formatError } from '@/utils/error';
 import { resolveInputId } from '@/utils/text';
 import { toTableData } from '@/utils/table';
-import { generateCompanyWikitext, ensureSameCompany, type CompanyData } from './generate-wikitext';
-
-/** queryCompanyData 的返回：聚合数据 + 可选 Bangumi 数据源的失败原因（降级时非 null） */
-interface CompanyDataResult {
-  data: CompanyData;
-  /** Bangumi 请求失败原因；Bangumi 未填或成功时为 null */
-  bangumiError: unknown | null;
-}
-
-/**
- * 根据 VNDB producer id（可选 Bangumi person id）抓取会社原始数据。
- *
- * 并发调用 VNDB 与 Bangumi 两个独立接口，组装为聚合的 CompanyData。
- * VNDB 始终查询；Bangumi 仅在提供 person id 时查询，为可选数据源——
- * 其请求失败时降级为 null（仅以 VNDB 数据生成），不阻断主流程，失败原因随结果返回供调用方提示。
- */
-async function queryCompanyData(
-  producerId: number,
-  bgmPersonId: number | null,
-): Promise<CompanyDataResult> {
-  const vndbPromise: Promise<VndbProducerData> = queryVndbProducer(producerId);
-  // Bangumi 为可选数据源：失败时降级为 null（仅 VNDB 生成），不阻断主流程；
-  // 失败原因（后端已格式化为含 title/description 的可读串）经闭包变量带出供调用方提示
-  let bangumiError: unknown | null = null;
-  const bangumiPromise: Promise<BangumiCompanyData | null> = bgmPersonId
-    ? queryBangumiCompany(bgmPersonId).catch((e: unknown) => {
-      bangumiError = e;
-      return null;
-    })
-    : Promise.resolve(null);
-  const [vndb, bangumi] = await Promise.all([vndbPromise, bangumiPromise]);
-  return {
-    data: {
-      vndb: vndb.producer,
-      galgames: vndb.galgames,
-      bangumi: bangumi?.company ?? null,
-      anime: bangumi?.anime ?? [],
-      music: bangumi?.music ?? [],
-      book: bangumi?.book ?? [],
-    },
-    bangumiError,
-  };
-}
 
 /** 从用户输入的数字或链接中解析 Bangumi person id */
 function parseBangumiId(value: string): number | null {
@@ -150,7 +105,6 @@ type TableBangumiWork = BangumiWork & { key: string };
 export default function CompanyGenerator() {
   const { message, modal } = App.useApp();
   const { t } = useTranslation();
-  const articles = useArticleStore((s) => s.articles);
   const updatedAt = useArticleStore((s) => s.updatedAt);
 
   /** 游戏作品表格列定义（VNDB Galgame），依赖 t 随界面语言变化重建 */
@@ -212,7 +166,6 @@ export default function CompanyGenerator() {
     },
   ], [t]);
 
-  const gameArticleMap = useMemo(() => buildGameArticleMap(articles), [articles]);
   const searchInputRef = useRef<SearchInputHandle>(null);
   const bangumiInputRef = useRef<SearchInputHandle>(null);
   const [searchValue, setSearchValue] = useState('');
@@ -260,8 +213,8 @@ export default function CompanyGenerator() {
   };
 
   /** VNDB 选中项 id 变化时清除上一轮生成结果 */
-  const handleProducerIdChange = (id: string | null) => {
-    setSelectedProducerId(id);
+  const handleProducerSelection = (option: SearchInputOption | null) => {
+    setSelectedProducerId(option?.id ?? null);
     setData(null);
     setWikitext('');
   };
@@ -284,16 +237,16 @@ export default function CompanyGenerator() {
   };
 
   /** Bangumi 选中项 id 变化时清除上一轮生成结果 */
-  const handleBangumiIdChange = (id: string | null) => {
-    setSelectedBangumiPersonId(id);
+  const handleBangumiSelection = (option: SearchInputOption | null) => {
+    setSelectedBangumiPersonId(option?.id ?? null);
     setData(null);
     setWikitext('');
   };
 
-  /** 渲染 wikitext 并展示 */
-  const render = (companyData: CompanyData, pageInfoMap?: Map<string, PageInfo>) => {
+  /** 展示生成结果 */
+  const render = (companyData: CompanyData, text: string) => {
     setData(companyData);
-    setWikitext(generateCompanyWikitext(companyData, gameArticleMap, pageInfoMap));
+    setWikitext(text);
   };
 
   /** 根据当前输入抓取数据并生成条目 wikitext */
@@ -314,42 +267,23 @@ export default function CompanyGenerator() {
     setData(null);
     setWikitext('');
     try {
-      const { data: companyData, bangumiError } = await queryCompanyData(parseInt(producerId, 10), bgmPersonId);
+      const result = await generateCompany(parseInt(producerId, 10), bgmPersonId);
 
-      // Bangumi 为可选数据源：用户填了 id 但请求失败降级为空时，非阻断提示（含失败原因）
-      if (bgmPersonId && bangumiError) {
-        message.warning(t('Bangumi 数据获取失败，已仅以 VNDB 数据生成：{{detail}}', { detail: formatError(bangumiError) }), 5);
+      if (result.mismatch) {
+        const confirmed = await modal.confirm({
+          title: t('会社匹配警告'),
+          content: t('VNDB 与 Bangumi 公司信息可能不一致：VNDB={{vndb}}，Bangumi={{bgm}}。如确认无误，可忽略此警告继续生成。', {
+            vndb: result.mismatch.vndb,
+            bgm: result.mismatch.bgm,
+          }),
+          okText: t('仍要继续'),
+          cancelText: t('取消'),
+        });
+        if (!confirmed) { return; }
       }
 
-      // 查询会社大家族模板页面信息（Template:{会社名}）
-      let pageInfoMap: Map<string, PageInfo> | undefined;
-      if (companyData.vndb.name) {
-        try {
-          pageInfoMap = await fetchPageInfo([`Template:${companyData.vndb.name}`]);
-        } catch {
-          message.warning(t('获取会社大家族模板信息失败，将跳过模板'));
-        }
-      }
-
-      // 前端一致性校验：不一致时弹确认框，用户可选择继续或中止
-      if (companyData.bangumi) {
-        const check = ensureSameCompany(companyData.vndb, companyData.bangumi);
-        if (!check.ok) {
-          modal.confirm({
-            title: t('会社匹配警告'),
-            content: t(check.key, check.params),
-            okText: t('仍要继续'),
-            cancelText: t('取消'),
-            onOk: () => {
-              render(companyData, pageInfoMap);
-              message.success(t('生成完成'));
-            },
-          });
-          return;
-        }
-      }
-
-      render(companyData, pageInfoMap);
+      render(result.data, result.wikitext);
+      result.warnings.forEach((warning) => message.warning(formatError(warning), 5));
       message.success(t('生成完成'));
     } catch (e) {
       message.error(t('生成失败: {{detail}}', { detail: formatError(e) }));
@@ -358,19 +292,19 @@ export default function CompanyGenerator() {
     }
   };
 
+  const help = (
+    <HelpButton>
+      <li>{t('VNDB 为必填项，用于生成会社基础信息与 Galgame 作品列表。')}</li>
+      <li>{t('Bangumi 为可选项，用于补充别名、官网和衍生作品（动画、音乐、书籍）。')}</li>
+      <li>{t('Bangumi 网络环境较差，请求失败时会自动跳过，仅以 VNDB 数据生成条目。')}</li>
+      <li>{t('作品内链根据条目统计及重定向页判断添加，遇到续作、特殊符号等无法判断，可能需要手动补充。')}</li>
+      <li>{t('提交前务必认真检查内容，如有错漏本工具不承担责任。')}</li>
+    </HelpButton>
+  );
+
   if (!updatedAt && !dismissedEmptyWarning) {
     return (
-      <Page
-        actions={
-          <HelpButton>
-            <li>{t('VNDB 为必填项，用于生成会社基础信息与 Galgame 作品列表。')}</li>
-            <li>{t('Bangumi 为可选项，用于补充 Logo、别名、官网和衍生作品（动画、音乐、书籍）。')}</li>
-            <li>{t('Bangumi 网络环境较差，请求失败时会自动跳过，仅以 VNDB 数据生成条目。')}</li>
-            <li>{t('作品内链根据条目统计及重定向页判断添加，遇到续作、特殊符号等无法判断，可能需要手动补充。')}</li>
-            <li>{t('提交前务必认真检查内容，如有错漏本工具不承担责任。')}</li>
-          </HelpButton>
-        }
-      >
+      <Page actions={help}>
         <EmptyArticleWarning
           subTitle={t('条目统计数据为空，生成条目时可能无法正常生成作品内链。建议先前往条目统计页面获取数据。')}
           onDismiss={() => setDismissedEmptyWarning(true)}
@@ -380,18 +314,7 @@ export default function CompanyGenerator() {
   }
 
   return (
-    <Page
-      className='flex flex-col'
-      actions={
-        <HelpButton>
-          <li>{t('VNDB 为必填项，用于生成会社基础信息与 Galgame 作品列表。')}</li>
-          <li>{t('Bangumi 为可选项，用于补充 Logo、别名、官网和衍生作品（动画、音乐、书籍）。')}</li>
-          <li>{t('Bangumi 网络环境较差，请求失败时会自动跳过，仅以 VNDB 数据生成条目。')}</li>
-          <li>{t('作品内链根据条目统计及重定向页判断添加，遇到续作、特殊符号等无法判断，可能需要手动补充。')}</li>
-          <li>{t('提交前务必认真检查内容，如有错漏本工具不承担责任。')}</li>
-        </HelpButton>
-      }
-    >
+    <Page className='flex flex-col' actions={help}>
       <div className='flex flex-col gap-3 mb-3 shrink-0'>
         <div className='grid grid-cols-1 lg:grid-cols-[1fr_1fr_auto] gap-2'>
           <SearchInput
@@ -399,7 +322,7 @@ export default function CompanyGenerator() {
             className='w-full'
             fetchOptions={handleFetchProducerOptions}
             onValueChange={handleProducerValueChange}
-            onIdChange={handleProducerIdChange}
+            onSelectionChange={handleProducerSelection}
             disabled={loading}
             placeholder={t('通过名称搜索 VNDB 会社，或直接输入 producer id')}
           />
@@ -408,7 +331,7 @@ export default function CompanyGenerator() {
             className='w-full'
             fetchOptions={handleFetchBangumiOptions}
             onValueChange={handleBangumiValueChange}
-            onIdChange={handleBangumiIdChange}
+            onSelectionChange={handleBangumiSelection}
             disabled={loading}
             placeholder={t('通过名称搜索 Bangumi 会社，或直接输入 person id / 链接')}
           />
@@ -416,7 +339,7 @@ export default function CompanyGenerator() {
             type='primary'
             icon={<CheckOutlined />}
             loading={loading}
-            disabled={!producerId || bangumiInvalid}
+            disabled={loading || !producerId || bangumiInvalid}
             onClick={handleGenerate}
           >
             {t('开始生成')}

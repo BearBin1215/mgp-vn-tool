@@ -2,14 +2,9 @@ import { useState, useMemo } from 'react';
 import { App, Button, Input, Table, Modal, type TableColumnsType } from 'antd';
 import { CheckOutlined, SearchOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
-import moegirl from '@/api/moegirl';
+import { queryCvIndex, type CvIndexEntry } from '@/api/moegirl';
 import MoegirlLink from '@/components/moegirl-link';
 import { formatError } from '@/utils/error';
-
-interface TemplateLink {
-  text: string;
-  href: string;
-}
 
 interface TemplateLinkModalProps {
   open: boolean;
@@ -20,7 +15,7 @@ interface TemplateLinkModalProps {
 export default function TemplateLinkModal({ open, onClose, onSelect }: TemplateLinkModalProps) {
   const { message } = App.useApp();
   const { t } = useTranslation();
-  const [links, setLinks] = useState<TemplateLink[]>([]);
+  const [links, setLinks] = useState<CvIndexEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState('');
   const [pageSize, setPageSize] = useState(10);
@@ -28,30 +23,14 @@ export default function TemplateLinkModal({ open, onClose, onSelect }: TemplateL
   const filteredLinks = useMemo(() => {
     if (!search) { return links; }
     const q = search.toLowerCase();
-    return links.filter((l) => {
-      const match = l.href.match(/[?&]title=([^&]*)/);
-      const title = match ? decodeURIComponent(match[1]) : l.href;
-      return l.text.toLowerCase().includes(q) || title.toLowerCase().includes(q);
-    });
+    return links.filter((l) => l.name.toLowerCase().includes(q) || l.title.toLowerCase().includes(q));
   }, [links, search]);
 
   const fetchLinks = async () => {
     setLoading(true);
     try {
-      const res = await moegirl.post({
-        action: 'parse',
-        text: '{{R-18作品声优索引}}',
-        prop: 'text',
-        contentmodel: 'wikitext',
-      });
-      const html = (res as { parse?: { text?: string } }).parse?.text || '';
-      const parser = new DOMParser();
-      const doc = parser.parseFromString(html, 'text/html');
-      const anchors = doc.querySelectorAll('a.new');
-      setLinks(Array.from(anchors).map((a) => ({
-        text: a.textContent || '',
-        href: a.getAttribute('href') || '',
-      })));
+      // 模板解析与红链提取由 Rust 完成，前端只需拿显示名与解码后的条目标题
+      setLinks(await queryCvIndex());
     } catch (e) {
       message.error(t('获取模板失败: {{detail}}', { detail: formatError(e) }));
     } finally {
@@ -69,25 +48,21 @@ export default function TemplateLinkModal({ open, onClose, onSelect }: TemplateL
     onClose();
   };
 
-  const columns: TableColumnsType<TemplateLink & { key: string }> = useMemo(() => [
-    { title: t('声优名'), dataIndex: 'text', key: 'text' },
+  const columns: TableColumnsType<CvIndexEntry & { key: string }> = useMemo(() => [
+    { title: t('声优名'), dataIndex: 'name', key: 'name' },
     {
       title: t('条目名'),
-      dataIndex: 'href',
-      key: 'href',
-      render: (href: string) => {
-        const match = href.match(/[?&]title=([^&]*)/);
-        const title = match ? decodeURIComponent(match[1]) : href;
-        return (
-          <MoegirlLink
-            title={title}
-            params={{ action: 'edit', redlink: '1' }}
-            red
-          >
-            {title}
-          </MoegirlLink>
-        );
-      },
+      dataIndex: 'title',
+      key: 'title',
+      render: (title: string) => (
+        <MoegirlLink
+          title={title}
+          params={{ action: 'edit', redlink: '1' }}
+          red
+        >
+          {title}
+        </MoegirlLink>
+      ),
     },
     {
       title: t('操作'),
@@ -100,7 +75,7 @@ export default function TemplateLinkModal({ open, onClose, onSelect }: TemplateL
           size='small'
           icon={<CheckOutlined />}
           onClick={() => {
-            onSelect(record.text);
+            onSelect(record.name);
             handleClose();
           }}
         >

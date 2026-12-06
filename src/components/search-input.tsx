@@ -6,7 +6,7 @@ import { formatError } from '@/utils/error';
 import { isNumeric } from '@/utils/text';
 
 /** 搜索下拉选项 */
-export interface SearchInputOption {
+export interface SearchInputOption<T = never> {
   /** 选项唯一键（用于内部区分同名条目，需唯一） */
   value: string;
   /** 下拉项展示内容 */
@@ -15,6 +15,8 @@ export interface SearchInputOption {
   id: string;
   /** 选中后填入输入框的显示文本，未提供时回退到 value */
   display?: string;
+  /** 选中条目时交给页面的附加数据。 */
+  data?: T;
 }
 
 /** 通过 ref 暴露的命令式接口 */
@@ -25,11 +27,11 @@ export interface SearchInputHandle {
   cancelPendingSearch: () => void;
 }
 
-interface SearchInputProps {
+interface SearchInputProps<T> {
   /** 命令式接口引用（React 19 ref as prop） */
   ref?: Ref<SearchInputHandle>;
   /** 根据关键词异步搜索，返回选项列表 */
-  fetchOptions: (keyword: string) => Promise<SearchInputOption[]>;
+  fetchOptions: (keyword: string) => Promise<SearchInputOption<T>[]>;
   /** 输入框占位符 */
   placeholder?: string;
   /** 是否禁用 */
@@ -38,27 +40,27 @@ interface SearchInputProps {
   className?: string;
   /** 输入值变化（手动输入、选中、程序注入均会触发） */
   onValueChange?: (value: string) => void;
-  /** 已选 id 变化：选中某项时为该 id，手动输入或清空时为 null */
-  onIdChange?: (id: string | null) => void;
+  /** 选中时返回选项，手动输入、清空或外部搜索时返回 null。 */
+  onSelectionChange?: (option: SearchInputOption<T> | null) => void;
   /** 搜索失败回调，未提供时使用默认的 message 提示 */
   onSearchError?: (e: unknown) => void;
 }
 
 /** 带防抖的名称搜索输入框，支持直接输入 id 跳过搜索 */
-export default function SearchInput({
+export default function SearchInput<T = never>({
   ref,
   fetchOptions,
   placeholder,
   disabled,
   className,
   onValueChange,
-  onIdChange,
+  onSelectionChange,
   onSearchError,
-}: SearchInputProps) {
+}: SearchInputProps<T>) {
   const { message } = App.useApp();
   const { t } = useTranslation();
   const [value, setValue] = useState('');
-  const [options, setOptions] = useState<SearchInputOption[]>([]);
+  const [options, setOptions] = useState<SearchInputOption<T>[]>([]);
   // 搜索中状态：仅影响输入框 suffix 的「搜索中...」提示
   const [searching, setSearching] = useState(false);
   const searchTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -112,7 +114,7 @@ export default function SearchInput({
     setValueAndSearch: (v: string) => {
       setValue(v);
       onValueChange?.(v);
-      onIdChange?.(null);
+      onSelectionChange?.(null);
       doSearch(v);
     },
     cancelPendingSearch: () => {
@@ -130,7 +132,7 @@ export default function SearchInput({
   const handleSearch = (v: string) => {
     setValue(v);
     onValueChange?.(v);
-    onIdChange?.(null);
+    onSelectionChange?.(null);
     setSearching(false);
 
     // 清除上一次挂起的防抖定时器，避免快速连续输入时触发多次搜索
@@ -163,12 +165,12 @@ export default function SearchInput({
   };
 
   /** 选中某项时记录对应 id，并将显示文本回填输入框 */
-  const handleSelect = (_v: string, option: SearchInputOption) => {
+  const handleSelect = (_v: string, option: SearchInputOption<T>) => {
     const display = option.display ?? option.value;
     // 选中后 onChange 会以 option.value（唯一键）触发，此处先回填显示文本
     setValue(display);
     onValueChange?.(display);
-    onIdChange?.(option.id);
+    onSelectionChange?.(option);
     // 标记下一次 onChange 为选中回填，避免被 option.value 覆盖
     selectingRef.current = option.value;
   };

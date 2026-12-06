@@ -1,11 +1,10 @@
 import { create } from 'zustand';
+import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import moegirl from '@/api/moegirl';
+import { Store } from '@tauri-apps/plugin-store';
 import { DEFAULT_USER_AGENT, DEFAULT_FEISHU_APP_ID } from '@/utils/constants';
 import { isErogamescapeUrl, type ErogamescapeUrl, type MoegirlHost } from '@/lib/types';
-import { loadConfigStore } from '@/lib/config-store';
 import { changeUiLanguage, detectSystemUiLanguage, isUiLanguage, type UiLanguage } from '@/i18n';
-import { useMoegirlStore } from './moegirl-store';
 
 export type ColorMode = 'light' | 'dark';
 
@@ -42,12 +41,9 @@ interface SettingsStore {
   /** 批评空间主机地址 */
   erogamescapeUrl: ErogamescapeUrl;
   setErogamescapeHost: (host: ErogamescapeUrl) => void;
-  /** 批评空间账号 */
-  erogamescapeUsername: string;
-  setErogamescapeUsername: (username: string) => void;
-  /** 批评空间密码 */
-  erogamescapePassword: string;
-  setErogamescapePassword: (password: string) => void;
+  /** 批评空间镜像站凭证 */
+  erogamescapeCredentials: ErogamescapeCredentials;
+  setErogamescapeCredentials: (credentials: ErogamescapeCredentials) => Promise<void>;
   /** 批评空间请求超时时长（秒） */
   erogamescapeTimeout: number;
   setErogamescapeTimeout: (seconds: number) => void;
@@ -69,12 +65,6 @@ interface SettingsStore {
   /** 萌娘百科请求超时时长（秒） */
   moegirlTimeout: number;
   setMoegirlTimeout: (seconds: number) => void;
-  /** 萌娘百科登录用户名（未登录为空） */
-  moegirlUsername: string;
-  /** 登录萌娘百科 */
-  loginMoegirl: (username: string, password: string) => Promise<void>;
-  /** 登出萌娘百科 */
-  logoutMoegirl: () => Promise<void>;
   /** Galgame 统计表应用 App ID */
   feishuStatsTableAppId: string;
   setFeishuStatsTableAppId: (id: string) => void;
@@ -86,19 +76,17 @@ interface SettingsStore {
   setArticlePageSize: (size: number) => void;
 }
 
-/** Tauri store 实例（路径由后端统一解析到用户配置目录） */
-const storePromise = loadConfigStore('settings.json');
+const storePromise = invoke<string>('settings_store_path').then((path) => Store.load(path));
 
-/** 从 Tauri store 读取设置；校验失败或未保存时返回默认值。 */
-const readSetting = async <T>(
-  key: string,
-  fallback: T,
-  isValid: (value: unknown) => boolean = (value) => value !== undefined && value !== null,
-): Promise<T> => {
-  const store = await storePromise;
-  const saved = await store.get<unknown>(key);
-  return isValid(saved) ? saved as T : fallback;
-};
+interface ErogamescapeCredentials {
+  username: string;
+  password: string;
+}
+
+const isErogamescapeCredentials = (value: unknown): value is ErogamescapeCredentials =>
+  typeof value === 'object' && value !== null
+  && 'username' in value && typeof value.username === 'string'
+  && 'password' in value && typeof value.password === 'string';
 
 /** 将设置写入 Tauri store 并保存。 */
 const persistSetting = async (key: string, value: unknown): Promise<void> => {
@@ -113,9 +101,7 @@ const persistSetting = async (key: string, value: unknown): Promise<void> => {
  * 已保存过则尊重用户选择；从未保存过（如首次启动）时向后端查询系统语言，并立即写入持久化存储，
  * 使下次启动的窗口标题等依赖持久化语言的逻辑无需再次探测。
  */
-const readUiLanguage = async (): Promise<UiLanguage> => {
-  const store = await storePromise;
-  const saved = await store.get<unknown>('uiLanguage');
+const readUiLanguage = async (saved: unknown): Promise<UiLanguage> => {
   if (isUiLanguage(saved)) {
     return saved;
   }
@@ -146,7 +132,6 @@ const normalizeErogamescapeUrl = (value: string): ErogamescapeUrl => {
 export const useSettingsStore = create<SettingsStore>((set) => ({
   colorMode: 'light',
   uiLanguage: 'zh-CN',
-  moegirlUsername: '',
   feishuStatsTableAppId: DEFAULT_FEISHU_APP_ID,
   feishuStatsTableAppSecret: '',
   articlePageSize: 100,
@@ -191,15 +176,23 @@ export const useSettingsStore = create<SettingsStore>((set) => ({
     await persistSetting('erogamescapeUrl', host);
     set({ erogamescapeUrl: host });
   },
-  erogamescapeUsername: '',
-  setErogamescapeUsername: async (username) => {
-    await persistSetting('erogamescapeUsername', username);
-    set({ erogamescapeUsername: username });
-  },
-  erogamescapePassword: '',
-  setErogamescapePassword: async (password) => {
-    await persistSetting('erogamescapePassword', password);
-    set({ erogamescapePassword: password });
+  erogamescapeCredentials: { username: '', password: '' },
+  setErogamescapeCredentials: async (credentials) => {
+    const store = await storePromise;
+    const key = 'erogamescapeCredentials';
+    const previous = await store.get(key);
+    await store.set(key, credentials);
+    try {
+      await store.save();
+    } catch (error) {
+      if (previous === undefined) {
+        await store.delete(key);
+      } else {
+        await store.set(key, previous);
+      }
+      throw error;
+    }
+    set({ erogamescapeCredentials: credentials });
   },
   erogamescapeTimeout: 30,
   setErogamescapeTimeout: async (seconds) => {
@@ -261,18 +254,6 @@ export const useSettingsStore = create<SettingsStore>((set) => ({
     set({ moegirlTimeout: seconds });
   },
 
-  loginMoegirl: async (username, password) => {
-    const name = await moegirl.login(username, password);
-    set({ moegirlUsername: name });
-    void useMoegirlStore.getState().fetchUserInfo();
-  },
-
-  logoutMoegirl: async () => {
-    await moegirl.logout();
-    useMoegirlStore.getState().clearUserInfo();
-    set({ moegirlUsername: '' });
-  },
-
   setFeishuStatsTableAppId: async (id) => {
     await persistSetting('feishuStatsTableAppId', id);
     set({ feishuStatsTableAppId: id });
@@ -292,77 +273,39 @@ export const useSettingsStore = create<SettingsStore>((set) => ({
 /** 从 Tauri store 加载保存的设置并更新 zustand store */
 export const initSettings = async () => {
   const store = await storePromise;
-  const [
-    colorMode,
-    uiLanguage,
-    uiFont,
-    codeFont,
-    backgroundImage,
-    backgroundImageTransparency,
-    erogamescapeUrl,
-    erogamescapeTimeout,
-    bangumiTimeout,
-    bangumiRetries,
-    bangumiRetryDelay,
-    moegirlApiHost,
-    moegirlJumpHost,
-    feishuStatsTableAppId,
-    feishuStatsTableAppSecret,
-    articlePageSize,
-    moegirlUserAgent,
-    moegirlRetries,
-    moegirlRetryDelay,
-    moegirlTimeout,
-  ] = await Promise.all([
-    readSetting<ColorMode>('colorMode', 'light', (v): v is ColorMode => v === 'light' || v === 'dark'),
-    readUiLanguage(),
-    readSetting('uiFont', '', isNonEmptyString),
-    readSetting('codeFont', '', isNonEmptyString),
-    readSetting('backgroundImage', '', isNonEmptyString),
-    readSetting('backgroundImageTransparency', 90, isFiniteNumber),
-    readSetting('erogamescapeUrl', DEFAULT_EROGAMESCAPE_URL, isNonEmptyString).then(normalizeErogamescapeUrl),
-    readSetting('erogamescapeTimeout', 30, isFiniteNumber),
-    readSetting('bangumiTimeout', 30, isFiniteNumber),
-    readSetting('bangumiRetries', 2, isFiniteNumber),
-    readSetting('bangumiRetryDelay', 1000, isFiniteNumber),
-    readSetting<MoegirlHost>('moegirlApiHost', 'mzh.moegirl.org.cn', isNonEmptyString),
-    readSetting<MoegirlHost | 'same'>('moegirlJumpHost', 'same', isNonEmptyString),
-    readSetting('feishuStatsTableAppId', DEFAULT_FEISHU_APP_ID, isNonEmptyString),
-    readSetting('feishuStatsTableAppSecret', '', isNonEmptyString),
-    readSetting('articlePageSize', 100, isFiniteNumber),
-    readSetting('moegirlUserAgent', DEFAULT_USER_AGENT, isNonEmptyString),
-    readSetting('moegirlRetries', 1, isFiniteNumber),
-    readSetting('moegirlRetryDelay', 1000, isFiniteNumber),
-    readSetting('moegirlTimeout', 30, isFiniteNumber),
-  ]);
-  const [erogamescapeUsername, erogamescapePassword, moegirlUsername] = await Promise.all([
-    store.get<string>('erogamescapeUsername').then((v) => v || ''),
-    store.get<string>('erogamescapePassword').then((v) => v || ''),
-    moegirl.checkLogin().then((v) => v || ''),
-  ]);
+  const settings = Object.fromEntries<unknown>(await store.entries());
+  const read = <T>(key: string, fallback: T, isValid: (value: unknown) => boolean): T => {
+    const saved = settings[key];
+    return isValid(saved) ? saved as T : fallback;
+  };
+  // 已保存的独立账号和密码字段仍可读取。
+  const credentials = isErogamescapeCredentials(settings.erogamescapeCredentials)
+    ? settings.erogamescapeCredentials
+    : {
+      username: read('erogamescapeUsername', '', isNonEmptyString),
+      password: read('erogamescapePassword', '', isNonEmptyString),
+    };
   useSettingsStore.setState({
-    colorMode,
-    uiLanguage,
-    uiFont,
-    codeFont,
-    backgroundImage,
-    backgroundImageTransparency,
-    erogamescapeUrl,
-    erogamescapeTimeout,
-    bangumiTimeout,
-    bangumiRetries,
-    bangumiRetryDelay,
-    erogamescapeUsername,
-    erogamescapePassword,
-    moegirlApiHost,
-    moegirlJumpHost,
-    moegirlUsername,
-    feishuStatsTableAppId,
-    feishuStatsTableAppSecret,
-    articlePageSize,
-    moegirlUserAgent,
-    moegirlRetries,
-    moegirlRetryDelay,
-    moegirlTimeout,
+    colorMode: read<ColorMode>('colorMode', 'light', (value) => value === 'light' || value === 'dark'),
+    uiLanguage: await readUiLanguage(settings.uiLanguage),
+    uiFont: read('uiFont', '', isNonEmptyString),
+    codeFont: read('codeFont', '', isNonEmptyString),
+    backgroundImage: read('backgroundImage', '', isNonEmptyString),
+    backgroundImageTransparency: read('backgroundImageTransparency', 90, isFiniteNumber),
+    erogamescapeUrl: normalizeErogamescapeUrl(read('erogamescapeUrl', DEFAULT_EROGAMESCAPE_URL, isNonEmptyString)),
+    erogamescapeTimeout: read('erogamescapeTimeout', 30, isFiniteNumber),
+    bangumiTimeout: read('bangumiTimeout', 30, isFiniteNumber),
+    bangumiRetries: read('bangumiRetries', 2, isFiniteNumber),
+    bangumiRetryDelay: read('bangumiRetryDelay', 1000, isFiniteNumber),
+    erogamescapeCredentials: credentials,
+    moegirlApiHost: read<MoegirlHost>('moegirlApiHost', 'mzh.moegirl.org.cn', isNonEmptyString),
+    moegirlJumpHost: read<MoegirlHost | 'same'>('moegirlJumpHost', 'same', isNonEmptyString),
+    feishuStatsTableAppId: read('feishuStatsTableAppId', DEFAULT_FEISHU_APP_ID, isNonEmptyString),
+    feishuStatsTableAppSecret: read('feishuStatsTableAppSecret', '', isNonEmptyString),
+    articlePageSize: read('articlePageSize', 100, isFiniteNumber),
+    moegirlUserAgent: read('moegirlUserAgent', DEFAULT_USER_AGENT, isNonEmptyString),
+    moegirlRetries: read('moegirlRetries', 1, isFiniteNumber),
+    moegirlRetryDelay: read('moegirlRetryDelay', 1000, isFiniteNumber),
+    moegirlTimeout: read('moegirlTimeout', 30, isFiniteNumber),
   });
 };

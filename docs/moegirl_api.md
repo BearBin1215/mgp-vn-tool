@@ -1,10 +1,9 @@
 # 萌娘百科 API 使用文档
 
 - [持久化设置项](#持久化设置项)
-- [请求方式](#请求方式)
+- [会话与用户资料](#会话与用户资料)
 - [批量查询命令](#批量查询命令)
 - [自动添加的参数](#自动添加的参数)
-- [请求示例](#请求示例)
 - [continue 分页机制](#continue-分页机制)
   - [continue 字段与 prop 的对应关系](#continue-字段与-prop-的对应关系)
   - [处理规则](#处理规则)
@@ -13,7 +12,7 @@
 
 ## 持久化设置项
 
-设置项存储在 Tauri Store 的 `settings.json` 中，由前端 `useSettingsStore` 写入、后端 `moegirl_request` 读取。
+设置项存储在 Tauri Store 的 `settings.json` 中，由前端 `useSettingsStore` 写入、后端请求上下文读取。
 
 | Store Key | 类型 | 默认值 | 说明 |
 |-----------|------|--------|------|
@@ -23,90 +22,47 @@
 | `moegirlRetries` | number | `1` | 请求失败重试次数 |
 | `moegirlRetryDelay` | number | `1000` | 请求失败重试间隔（毫秒） |
 | `moegirlTimeout` | number | `30` | 请求超时时长（秒） |
-| `moegirlUsername` | string | `''` | 当前登录用户名（未登录为空，由 `moegirl_check_login` 初始化） |
 
-> Cookie 通过系统凭据存储（keyring）持久化，service 名 `com.bearbin.mgp-vn-tool`，entry 名 `moegirl-cookies`。萌百各子站点（mzh./zh.）共用同一套 cookie，`Domain=moegirl.org.cn` 的 cookie 会自动携带到所有子域。keyring 仅以紧凑格式持久化具有有效 `Max-Age` 或 `Expires` 的 SSO 登录 Cookie；会话 Cookie 和短期路由 Cookie 只在当前应用进程中保留。登录状态通过本地关键 SSO Cookie 的有效期判断；既有 API 请求明确返回 `notloggedin` 时会清除本地登录态，不会为检查登录状态额外发起请求。
+## 会话与用户资料
 
-## 请求方式
+应用内只维护一个「当前会话」，每个会话持有独立的 Cookie 容器（`cookie_store`）。请求上下文在创建时固定发起时的会话，登录、退出或失效只切换当前会话：
 
-通过 `src/api/moegirl.ts` 中封装的方法调用；请求域名、User-Agent、重试等配置由后端从设置存储读取，前端只传方法和参数：
+- **登录** `moegirl_login(username, password)`：在独立容器中获取 login token 并提交 `clientlogin`。成功后切换为当前会话并写回凭据存储。登录与退出串行执行。
+- **退出** `moegirl_logout()`：与登录失效共用清理逻辑，切换到新的空容器并清空凭据存储。凭据清理失败时界面仍切换为已退出，返回值中的 `warning`（`moegirl_keyring_cleanup_failed`）提示下次启动可能读到旧凭据。
+- **快照** `moegirl_session()`：返回 `{ session, warning? }`。`session` 包含 `seq`、`username` 和 `profile`。登录、资料更新、退出或失效时递增 `seq`，前端据此丢弃旧快照。
+- **事件** `moegirl-session`：三个会话命令和事件使用同一种返回结构。`profile` 包含 `groups`、`rights`、`displayname` 和 `displaytag`。前端启动时先订阅事件，再读取初始快照。
 
-- `post(params)`：POST 请求
-- `login(username, password)`：登录萌百，成功返回用户名；clientlogin 流程与登录 token 的获取均在后端完成，密码不驻留前端
-- `checkLogin()`：检查本地关键 SSO Cookie 是否齐全且未过期
-- `getUserRights()`：获取当前用户的 groups、rights 与显示昵称
-- `logout()`：退出登录，清空 cookie
+资料查询要求当前账号已登录。收到 `notloggedin`、`assertuserfailed` 或 `userinfo.anon: true` 时清理当前会话。`action-notallowed` 返回 `moegirl_permission_denied`。权限错误、超时和解析失败均保留当前会话。账号切换或退出后，旧任务在处理响应、重试或请求下一页前返回 `moegirl_session_changed`。
 
-涉及较多数据的请求（如批量查询分类）使用 POST 而非 GET，以避免出现 413（请求体过大）错误。
+### 凭据与资料缓存
+
+- Cookie 经系统凭据存储（keyring）持久化。service 使用 Tauri 应用标识，正式版为 `com.bearbin.mgp-vn-tool`，entry 为 `moegirl-cookies`。萌百各子站点共用 Cookie 容器，`Domain=moegirl.org.cn` 的 Cookie 会携带到相应子域。
+- keyring 仅以紧凑格式持久化具有有效 `Max-Age` 或 `Expires` 的 SSO 登录 Cookie；会话 Cookie 和短期路由 Cookie 只在当前应用进程中保留。只有当前会话的 Cookie 会写入，旧会话收到的 `Set-Cookie` 只更新其自身容器。
+- 用户资料（用户组、权限、显示昵称）由 Rust 通过 Tauri Store 写入 `moegirl.json` 的 `profile` 记录，账号标识与资料保存在同一条记录中。匹配时优先使用账号 ID（`moegirlSSOUserID`），会话缺少 ID 时使用站点返回的规范用户名；没有账号标识的旧版资料按缓存未命中处理。
+- 启动或登录后缺少资料时异步补取；补取失败不影响使用，后端会在后续联网查询成功时再重试一次。
 
 ## 批量查询命令
 
-以下命令在后端完成分批（按 `apihighlimits` 权限单批 500/50 标题，每次调用实时自查）、continue 分页与重定向/繁简转换映射，批次间串行请求；前端单次 invoke 即获得整个查询结果，封装于 `src/api/moegirl.ts`：
+声优模板弹窗使用 `moegirl_query_cv_index()` → `queryCvIndex`（封装于 `src/api/moegirl.ts`）：解析 `{{R-18作品声优索引}}`，用 `scraper` 提取 `a.new` 红链，返回声优显示名与从链接查询参数解码出的条目标题。
 
-- `moegirl_query_page_info(titles)` → `fetchPageInfo`：批量查询页面信息，返回标题（含繁简转换、重定向原始标题）到 `PageInfo`（pageId、isDisambiguation、categories、convertedFrom、redirectTo）的映射
-- `moegirl_query_page_data(titles)` → `queryPageData`：批量查询页面分类与重定向，返回标题到 `PageDataEntry`（categories、redirectTo、pageRedirects）的映射；categories 已过滤日本游戏作品、`XX作品`、与条目名相同的 PAGENAME 等冗余分类
-- `moegirl_query_log_events(eventType, startIso, endIso)` → `queryLogEvents`：抓取时间段内主命名空间指定类型日志（logevents 从新到旧枚举，startIso 为较早下界、endIso 为较晚上界）
-- `moegirl_query_page_wikitexts(titles)` → `queryPageWikitexts`：批量获取页面源代码，返回标题到源代码的映射（缺失或已删除的页面不在结果中）
+`src-tauri/src/moegirl/query.rs` 提供内部批量查询入口 `MoegirlQuery`。每次任务开始时查询 `apihighlimits` 权限，按 500 或 50 条分批并处理 continue 分页。
 
-命令内部复用同一请求上下文（client、超时与重试配置），响应解析失败时报 `moegirl_parse_failed` 错误。
+- `page_info`：按输入标题返回页面信息（pageId、消歧义、分类），重定向与繁简转换已在内部解析，供会社、声优与作品生成流程使用
+- `page_data`：在页面信息之外汇总反向重定向，供条目统计补齐资料与复核候选别名
+- `log_events`：查询指定时段内主命名空间的创建日志和各命名空间的移动日志，携带历史页面 ID（`logpage`）供匹配
+- `page_wikitexts`：批量获取页面源代码，跟完续页，供候选预填与生成流程使用
+
+查询上下文（client、超时、重试配置和发起时的会话）在单个任务内复用，响应解析失败时报 `moegirl_parse_failed` 错误。
 
 ## 自动添加的参数
 
-以下参数由 Rust 后端自动添加，调用时**无需手动传入**：
+Rust 请求层固定使用以下参数：
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
-| `format` | `"json"` | 不传时自动补为 `json` |
-| `formatversion` | `"2"` | format 为 json 时自动添加 |
-| `utf8` | `"1"` | format 为 json 时自动添加 |
-
-## 请求示例
-
-```typescript
-import moegirl from '@/api/moegirl';
-
-// 批量查询条目的页面信息与分类（fetchPageInfo 的单批次请求）
-// format/formatversion/utf8 由 Rust 后端自动添加，无需手动传入
-const res = await moegirl.post({
-  action: 'query',
-  prop: ['info', 'categories'],
-  titles: ['冥契的牧神节', '只愿'],
-  redirects: '1',          // 自动处理重定向
-  converttitles: '1',      // 自动处理繁简转换
-  clshow: '!hidden',       // 只显示非隐藏分类
-  cllimit: 'max',
-});
-```
-
-响应：
-```json
-{
-  "batchcomplete": true,
-  "query": {
-    "redirects": [
-      { "from": "只愿", "to": "破碎的祈愿" }
-    ],
-    "converted": [
-      { "from": "冥契的牧神节", "to": "冥契的牧神节" }
-    ],
-    "pages": [
-      {
-        "pageid": 434382,
-        "ns": 0,
-        "title": "冥契的牧神节",
-        "categories": [
-          { "ns": 14, "title": "Category:Windows游戏" },
-          { "ns": 14, "title": "Category:UGUISU KAGURA作品" },
-          { "ns": 14, "title": "Category:冥契的牧神节" }
-        ]
-      }
-    ]
-  },
-  "limits": { "categories": 500 }
-}
-```
-
-> 顶层 `redirects` 与 `converted` 仅在请求中带 `redirects`/`converttitles` 时出现，分别记录重定向与繁简转换的 `from → to` 映射。
+| `format` | `"json"` | JSON 响应 |
+| `formatversion` | `"2"` | 使用 MediaWiki JSON v2 结构 |
+| `utf8` | `"1"` | 保留响应中的 Unicode 字符 |
 
 ## continue 分页机制
 
@@ -120,6 +76,8 @@ const res = await moegirl.post({
 |------|--------------|------|
 | `categories` | `clcontinue` | 分类数据未返回完 |
 | `redirects` | `rdcontinue` | 页面重定向列表未返回完 |
+| `revisions` | `rvcontinue` | 页面版本数据未返回完 |
+| `logevents`（list） | `lecontinue` | 日志未返回完 |
 | 任意 prop | `continue` | 通用分页 token |
 
 ### 处理规则
@@ -127,11 +85,11 @@ const res = await moegirl.post({
 1. **只要有 `continue` 就要继续请求**，直到响应中不再出现 `continue` 为止
 2. **`continue` 中所有字段都要原样作为请求参数传入**，缺一不可
 3. 多个 `continue` 字段可以同时出现，例如同时请求 `prop: ["redirects", "categories"]` 时，可能同时返回 `rdcontinue`、`clcontinue` 和 `continue`
-4. 一般通过 `do {...} while (hasMore)` 来实现，先发起请求，以请求中有无 `continue` 判定是否继续循环执行
+4. 如果服务端重复返回同一个游标，任务以错误结束，避免无限请求。
 
 ### 示例
 
-以 `fetchPageInfo` 的实际请求为例（`prop: ['info', 'categories']`），首次请求返回：
+以页面数据查询（`MoegirlQuery::page_data`）的请求为例（`prop: ['info', 'redirects', 'categories']`），首次请求返回：
 
 ```json
 {
@@ -148,12 +106,14 @@ const res = await moegirl.post({
 ```jsonc
 {
   "action": "query",
-  "prop": ["info", "categories"],
+  "prop": "info|redirects|categories",
   "titles": ["冥契的牧神节", "只愿"],
   "redirects": "1",
   "converttitles": "1",
   "clshow": "!hidden",
   "cllimit": "max",
+  "rdprop": "title",
+  "rdlimit": "max",
   // 以下为 continue 字段，必须全部传入
   "clcontinue": "434382|PlayStation_4游戏",
   "continue": "||"

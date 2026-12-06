@@ -150,7 +150,7 @@ Invalid 'id' filter: Invalid value.
 
 | 字段 | 类型 | 说明 | 本工具处理 |
 | --- | --- | --- | --- |
-| `id` | string | VN id（如 `v21465`） | 用作原名回退；前端关联层级判定 |
+| `id` | string | VN id（如 `v21465`） | 用作原名回退；生成流程关联层级判定 |
 | `olang` | string | 原始语言 | 取该语言的 `main` 标题作原名 |
 | `released` | string \| null | 发售日 `YYYY-MM-DD` | 作为作品日期 |
 | `titles` | array | 标题列表，见下 | 取原名与中文名 |
@@ -160,7 +160,7 @@ Invalid 'id' filter: Invalid value.
 - 原名：`lang` 等于 `olang` 且 `main=true` 的标题（回退到 `olang` 首个，再回退 VN id）；
 - 中文名：`zh-Hans` 或 `zh-Hant` 首个，且与原名不同。
 
-`relations` 每项为 `{ "relation": string, "id": string }`。后端原样透传所有 relations，前端仅用 `orig`（原作）触发衍生作品缩进；`preq`/`seq`/`set`/`fan` 等为平级或反向关系，不触发缩进。
+`relations` 每项为 `{ "relation": string, "id": string }`。Rust 渲染作品列表时按 `orig`（原作）关系对衍生作品缩进。
 
 > 注意：同一 VN 可能有多个 release（初回版、体验版等），直接查询 VN 可避免重复。
 

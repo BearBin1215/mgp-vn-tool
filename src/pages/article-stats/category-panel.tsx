@@ -3,7 +3,7 @@ import { uniq } from 'es-toolkit';
 import { Button, Input, Modal, Radio, Space, Tag, Tooltip, Typography } from 'antd';
 import { ClearOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
-import type { Article } from '@/stores/article-store';
+import type { Article } from '@/api/articles';
 
 /** 预设分类，无论成员数量多少都参与展示排序 */
 const PRESET_CATEGORIES = ['恋爱冒险游戏', '视觉小说', '冒险游戏'];

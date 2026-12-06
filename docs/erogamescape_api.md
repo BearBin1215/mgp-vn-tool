@@ -38,11 +38,11 @@
 * [实体联系图](http://erogamescape.dyndns.org/~ap2/ero/toukei_kaiseki/sql_doc/A5_ER.pdf)
 * [SQL执行表单](http://erogamescape.dyndns.org/~ap2/ero/toukei_kaiseki/sql_for_erogamer_form.php)
 
-## 请求流程
+## 请求流程（搜索命令）
 
 ```mermaid
 flowchart TD
-    A["前端 invoke() 调用"] --> B["后端读取连接配置"]
+    A["前端 invoke() 调用搜索命令"] --> B["后端读取连接配置"]
     B --> C["构造 SQL"]
     C --> D["post_sql() 发送 POST 请求"]
     D --> E{"check_status()\n检查响应状态"}
@@ -51,10 +51,12 @@ flowchart TD
     F --> H{"解析成功?"}
     H -- "是" --> I["后处理\n（分类/聚合）"]
     H -- "否" --> G
-    I --> J["wrap_response()\n包装为统一 JSON"]
+    I --> J["wrap_response()\n包装搜索响应"]
     G --> J
     J --> K["前端 unwrap()\n解包响应"]
 ```
+
+条目生成命令在 Rust 内部直接调用 `do_query_*`，不经过 `wrap_response` 与前端 `unwrap()`。
 
 ## 常用函数
 
@@ -67,13 +69,13 @@ flowchart TD
 | `fetch_page` | 获取批评空间普通页面 HTML（非 SQL 接口），复用连接配置与认证 |
 | `parse_result_table` | 解析SQL返回的 HTML ，返回结构化数据 |
 | `check_status` | 检查 HTTP 状态码 |
-| `wrap_response` | 将 `Result<Value, String>` 包装为 `{ statusCode, result, response }` JSON |
+| `wrap_response` | 将 `Result<Value, ToolError>` 包装为 `{ statusCode, result, response }` JSON |
 
 ### `read_settings`
 
 从 Tauri Store 中读取批评空间的连接配置，包含：
 - `url`：批评空间地址（默认 `http://erogamescape.dyndns.org/~ap2/ero/toukei_kaiseki`）
-- `username` / `password`：镜像站 HTTP Basic Auth 认证信息
+- 镜像站 HTTP Basic Auth 凭证保存在 `settings.json` 的 `erogamescapeCredentials` 对象中。读取时也兼容已有的独立账号和密码字段
 - `timeout`：请求超时时长（秒，默认 30）
 
 ### `post_sql`
@@ -88,7 +90,7 @@ flowchart TD
 
 获取批评空间普通页面 HTML（非 SQL 接口）：
 - 与 `post_sql` 共用 `read_settings` 的 URL/认证/超时配置，但走 GET 请求直接获取页面
-- 用于 `query_work_music_detail` 抓取 `game.php` 与 `music.php` 详情页
+- 用于生成流程的 `do_query_work_music_detail` 抓取 `game.php` 与 `music.php` 详情页
 - 状态非 2xx 时返回 `Err("HTTP {status}: {url}")`
 
 ### `parse_result_table`
@@ -133,7 +135,6 @@ SELECT
   c.url,                     -- 创作者官方主页URL
   c.twitter_username,        -- 创作者的twitter ID
   c.blog,                    -- 创作者的博客URL
-  c.blog_title,              -- 创作者的博客标题
   c.pixiv,                   -- 创作者的pixiv ID
   s.shubetu,                 -- 职种（5:声优 6:音乐，见 shokushu 表）
   s.shubetu_detail,          -- 1:主要 2:次要 3:其他
@@ -154,11 +155,11 @@ WHERE
 
 ## 读取详情
 
-`query_work_detail` 与 `query_work_music_detail` 用于作品条目生成，分别提供作品基本信息（含 STAFF/CAST/移植/续作）与音乐详情。
+`generate_work` 命令在 `src-tauri/src/generate/work.rs` 依次查询作品与曲目详情并发送预览。wikitext 由 `src-tauri/src/generate/work/render.rs` 根据查询结果生成。
 
 ### 作品详情
 
-`#[tauri::command] query_work_detail(app, work_id: u64)`
+`pub(crate) async fn do_query_work_detail(app, work_id: u64) -> Result<WorkDetail, ToolError>`
 
 按作品 ID 查询作品详情，单次请求拿到作品自身信息，再分别请求关联作品与 STAFF/CAST（关联查询失败不阻断主流程）。
 
@@ -169,7 +170,7 @@ WHERE
    - transplant 取 `model`/`sellday`/`brand`（补充平台与发行商）
    - sequel 取 `gamename`（续作游戏名列表）
 3. STAFF/CAST/歌手：`shokushu s JOIN createrlist c ON s.creater = c.id WHERE s.game = {work_id} AND s.shubetu IN (1,2,3,5,6,7)`
-   - 前端按 shubetu 分流：5→CAST，1/2/3/6/7→STAFF/音乐
+   - 生成流程按 shubetu 分流：5→CAST，1/2/3/6/7→STAFF/音乐
    - 注意未取 shubetu=4（角色设计）
 
 **响应结构**：
@@ -192,13 +193,13 @@ WHERE
 }
 ```
 
-字段含义详见 `src/api/erogamescape.ts` 的 `WorkDetail`/`WorkTransplant`/`StaffRecord` 类型定义。
+这些字段对应 `src-tauri/src/erogamescape.rs` 中供生成使用的 Rust 数据。前端预览的表格字段见 `src/api/generate.ts` 中的 `WorkTables`。
 
 ### 作品音乐详情
 
-`#[tauri::command] query_work_music_detail(app, work_id: u64)`
+`pub(crate) async fn do_query_work_music_detail(app, work_id: u64) -> Result<Vec<MusicCreatorDetail>, ToolError>`
 
-抓取作品的音乐详情，用于作品条目生成的「相关音乐」章节。分类信息由 SQL（shokushu.shubetu=6 的 shubetu_detail_name）提供，本命令负责获取 per-song 的曲名与创作者。
+抓取作品的音乐详情，用于作品条目生成的「相关音乐」章节。分类信息由 SQL（shokushu.shubetu=6 的 shubetu_detail_name）提供，本函数负责获取 per-song 的曲名与创作者。
 
 **请求流程**：
 1. 爬 `game.php?game={work_id}`，解析 `#music_summary_main` 表格拿到 `(music_id, song_name, summary_singer)`
@@ -212,7 +213,6 @@ WHERE
 ```json
 [
   {
-    "musicId": "8659",
     "songName": "OP主题歌",
     "singer": ["歌手A", "歌手B"],
     "lyricist": ["作词人"],
@@ -222,13 +222,13 @@ WHERE
 ]
 ```
 
-字段含义详见 `src/api/erogamescape.ts` 的 `MusicCreatorDetail` 类型定义。
+曲目查询和 `MusicCreatorDetail` 定义在 `src-tauri/src/erogamescape/music.rs`，供作品渲染时匹配曲目。
 
 ## 数据表
 
 ### brandlist - 厂牌信息
 
-`gamelist.brandname` 是本表的 `id` 外键；`search_games` 与 `query_work_detail` 均会 JOIN 本表取 `brandname` 作为制作组织名。
+`gamelist.brandname` 是本表的 `id` 外键；`search_games` 与 `do_query_work_detail` 均会 JOIN 本表取 `brandname` 作为制作组织名。
 
 | 列名 | 型 | 内容 |
 |------|-----|------|

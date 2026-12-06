@@ -10,21 +10,17 @@ import HelpButton from '@/components/help-button';
 import EmptyArticleWarning from '@/components/empty-article-warning';
 import DataTablePanel from '@/components/data-table-panel';
 import SearchInput, { type SearchInputHandle, type SearchInputOption } from '@/components/search-input';
-import { fetchPageInfo, type PageInfo } from '@/api/moegirl';
+import { searchCreators } from '@/api/erogamescape';
 import {
-  queryCreatorWorks,
-  searchCreators,
-  type CreatorWorksResult,
-  type GameRecord,
+  generateCv,
+  type CvTables,
   type GameConnection,
-  type GameConnectionKind,
-} from '@/api/erogamescape';
+  type GameRecord,
+} from '@/api/generate';
 import { shokushuDetailLabels, gameConnectionKindLabels } from '@/lib/erogamescape-dict';
 import { formatError } from '@/utils/error';
 import { resolveInputId } from '@/utils/text';
-import { buildGameArticleMap } from '@/utils/article-map';
 import { toTableData } from '@/utils/table';
-import { generateCVWikitext } from './generate-wikitext';
 import TemplateLinkModal from './template-link-modal';
 
 type TableGameRecord = GameRecord & { key: string };
@@ -63,16 +59,14 @@ export default function CvGenerator() {
       dataIndex: 'kind',
       key: 'kind',
       width: 80,
-      render: (value: GameConnectionKind) => gameConnectionKindLabels[value],
+      render: (value: GameConnection['kind']) => gameConnectionKindLabels[value],
     },
     { title: t('衍生作品'), dataIndex: 'subjectGameName', key: 'subjectGameName' },
     { title: t('原作'), dataIndex: 'objectGameName', key: 'objectGameName' },
   ], [t]);
 
-  const articles = useArticleStore((s) => s.articles);
   const updatedAt = useArticleStore((s) => s.updatedAt);
 
-  const gameArticleMap = useMemo(() => buildGameArticleMap(articles), [articles]);
   const [searchValue, setSearchValue] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
@@ -80,17 +74,17 @@ export default function CvGenerator() {
   const [dismissedEmptyWarning, setDismissedEmptyWarning] = useState(false);
 
   // 批评空间原始数据
-  const [creatorWorks, setCreatorWorks] = useState<CreatorWorksResult | null>(null);
+  const [cvTables, setCvTables] = useState<CvTables | null>(null);
   const { actingTableData, musicTableData, connectionsTableData } = useMemo(() => {
-    if (!creatorWorks) {
+    if (!cvTables) {
       return { actingTableData: [], musicTableData: [], connectionsTableData: [] };
     }
     return {
-      actingTableData: toTableData(creatorWorks.acting),
-      musicTableData: toTableData(creatorWorks.music),
-      connectionsTableData: toTableData(creatorWorks.gameConnections),
+      actingTableData: toTableData(cvTables.acting),
+      musicTableData: toTableData(cvTables.music),
+      connectionsTableData: toTableData(cvTables.gameConnections),
     };
-  }, [creatorWorks]);
+  }, [cvTables]);
   const hasSourceData = actingTableData.length > 0 || musicTableData.length > 0;
 
   // 右侧原始数据表格分段，memoize 以配合 DataTablePanel 的 memo 优化
@@ -119,6 +113,9 @@ export default function CvGenerator() {
 
   const canConfirm = resolveInputId(selectedId, searchValue) !== null;
 
+  // 生成调用序号：只接受当前调用的阶段消息
+  const callRef = useRef(0);
+
   const handleConfirm = async () => {
     const id = resolveInputId(selectedId, searchValue);
     if (!id) {
@@ -129,47 +126,40 @@ export default function CvGenerator() {
     searchInputRef.current?.cancelPendingSearch();
 
     // 清空已有数据
-    setCreatorWorks(null);
+    const call = ++callRef.current;
+    setCvTables(null);
     setWikitext('');
     setRegenerating(false);
 
     setGenerating(true);
     try {
-      const result = await queryCreatorWorks(Number(id));
-      setCreatorWorks(result);
-      if (result.acting.length === 0 && result.music.length === 0) {
+      const result = await generateCv(Number(id), {
+        onData: (data) => {
+          if (call === callRef.current) { setCvTables(data); }
+        },
+        onPreview: (text) => {
+          if (call !== callRef.current) { return; }
+          setWikitext(text);
+          setRegenerating(true);
+        },
+      });
+      if (call !== callRef.current) { return; }
+      result.warnings.forEach((warning) => message.warning(formatError(warning), 5));
+      if (!result.wikitext) {
         message.info(t('未查询到数据'));
         return;
       }
-
-      setWikitext(generateCVWikitext(result, gameArticleMap));
-      setRegenerating(true);
-
-      const charNames = new Set<string>();
-      for (const r of [...result.acting, ...result.music]) {
-        const raw = r.shubetuDetailName.replace(/\s+/g, '');
-        if (!raw) { continue; }
-        for (const name of raw.split('、').filter(Boolean)) {
-          charNames.add(name);
-        }
-      }
-      let pageInfoMap: Map<string, PageInfo> | undefined;
-      if (charNames.size > 0) {
-        try {
-          pageInfoMap = await fetchPageInfo([...charNames]);
-        } catch {
-          message.warning(t('获取角色页面信息失败，生成的条目文本将不包含内链'));
-        }
-      }
-
-      setWikitext(generateCVWikitext(result, gameArticleMap, pageInfoMap));
-      setRegenerating(false);
+      setWikitext(result.wikitext);
       message.success(t('生成完成'));
     } catch (e) {
-      message.error(t('查询失败: {{detail}}', { detail: formatError(e) }));
+      if (call === callRef.current) {
+        message.error(t('查询失败: {{detail}}', { detail: formatError(e) }));
+      }
     } finally {
-      setGenerating(false);
-      setRegenerating(false);
+      if (call === callRef.current) {
+        setGenerating(false);
+        setRegenerating(false);
+      }
     }
   };
 
@@ -215,7 +205,7 @@ export default function CvGenerator() {
           ref={searchInputRef}
           className='flex-1'
           onValueChange={setSearchValue}
-          onIdChange={setSelectedId}
+          onSelectionChange={(option) => setSelectedId(option?.id ?? null)}
           fetchOptions={handleFetchOptions}
           disabled={generating}
           placeholder={t('通过名称查找或直接输入批评空间创作者id开始生成')}

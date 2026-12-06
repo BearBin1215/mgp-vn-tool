@@ -23,7 +23,8 @@ import { uniq } from 'es-toolkit';
 import { useTranslation } from 'react-i18next';
 import Page from '@/components/page';
 import MoegirlLink from '@/components/moegirl-link';
-import { useArticleStore, initArticles, type Article } from '@/stores/article-store';
+import { useArticleStore, initArticles } from '@/stores/article-store';
+import type { Article } from '@/api/articles';
 import { useSettingsStore } from '@/stores/settings-store';
 import { formatError } from '@/utils/error';
 import UpdateCheckModal from './update-check-modal';
@@ -169,7 +170,16 @@ export default function ArticleStats() {
   // ─── 初始化 ───
   useEffect(() => {
     initArticles().then(() => {
-      const { hasShownUpdateReminder, updatedAt: latestUpdatedAt } = useArticleStore.getState();
+      const {
+        hasShownUpdateReminder,
+        updatedAt: latestUpdatedAt,
+        loadError,
+      } = useArticleStore.getState();
+      // 本地缓存读取失败时展示原因，刷新按钮仍可重建缓存
+      if (loadError) {
+        message.error(t('加载本地条目缓存失败：{{detail}}', { detail: loadError }), 6);
+        return;
+      }
       if (hasShownUpdateReminder) { return; }
       if (!latestUpdatedAt) { // 没有上次更新时间，说明未获取过数据，提醒是否更新
         useArticleStore.setState({ hasShownUpdateReminder: true });
@@ -246,12 +256,21 @@ export default function ArticleStats() {
 
   /** 打开检查更新弹窗并开始增量检测 */
   const handleCheckUpdates = () => {
+    if (useArticleStore.getState().pendingAppend) {
+      setUpdateCheckOpen(true);
+      return;
+    }
     if (!ensureFeishuConfig()) { return; }
     setUpdateCheckOpen(true);
-    useArticleStore.getState().checkUpdates()
-      .then((count) => {
-        if (count > 0) {
-          message.success(t('检测到 {{count}} 个候选条目，请完善后提交', { count }));
+    useArticleStore.getState().check()
+      .then((result) => {
+        result.warnings.forEach((warning) => message.warning(formatError(warning), 8));
+        if (result.detectionFailed) {
+          message.warning(t('检测未完成：{{detail}}', { detail: formatError(result.detectionFailed) }), 8);
+          return;
+        }
+        if (result.candidates.length > 0) {
+          message.success(t('检测到 {{count}} 个候选条目，请完善后提交', { count: result.candidates.length }));
         } else {
           message.info(t('没有检测到新条目'));
           setUpdateCheckOpen(false);
@@ -263,24 +282,19 @@ export default function ArticleStats() {
       });
   };
 
-  /** 候选提交成功后刷新统计数据 */
-  const handleUpdateSubmitted = async () => {
-    try {
-      await useArticleStore.getState().fetchFeishuTable();
-      await useArticleStore.getState().fetchPageData();
-    } catch (err) {
-      message.error(formatError(err), 5);
-    }
-  };
-
   /** 更新数据 */
   const handleRefresh = async () => {
     if (!ensureFeishuConfig()) { return; }
     try {
-      await useArticleStore.getState().fetchFeishuTable();
-      message.success(t('获取条目列表成功，正在获取分类和重定向信息…'));
-      await useArticleStore.getState().fetchPageData();
-      message.success(t('数据更新成功'));
+      const result = await useArticleStore.getState().refresh();
+      if (result.warnings.length > 0) {
+        message.warning(
+          t('数据已更新，但部分步骤失败：{{detail}}', { detail: result.warnings.map(formatError).join('\n') }),
+          8,
+        );
+      } else {
+        message.success(t('数据更新成功'));
+      }
     } catch (err) {
       message.error(formatError(err), 5);
     }
@@ -400,7 +414,6 @@ export default function ArticleStats() {
       <UpdateCheckModal
         open={updateCheckOpen}
         onClose={() => setUpdateCheckOpen(false)}
-        onSubmitted={handleUpdateSubmitted}
       />
     </Page>
   );

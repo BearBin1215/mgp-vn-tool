@@ -1,46 +1,60 @@
-//! 萌百相关方法
-//!
-//! cookie 经系统凭据存储（keyring）持久化，跨请求共享于全局 `CookieStoreMutex` 中；
-//! 请求的发送与 Set-Cookie 的接收由 reqwest 的 cookie_provider 自动处理。
-//! 关键 Cookie 变更通过比对检测，仅在变化时写回磁盘，避免每次请求都触发 I/O；
-//! 启动时以加载结果初始化比对基准，keyring 读取失败时不会用空数据覆盖已存凭据。
-//!
-//! 萌百各子站点（mzh./zh.）共用同一套 cookie 作为登录凭据
-use std::collections::HashMap;
+//! 萌百会话与查询。迟到的响应只会更新发起请求的会话容器。
+
+mod profile;
+pub(crate) mod query;
+mod request;
+
 use std::io::Cursor;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use cookie_store::CookieStore;
 use keyring::Entry;
-use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use reqwest::Url;
 use reqwest_cookie_store::CookieStoreMutex;
+use serde::Serialize;
 use serde_json::json;
+use tauri::Emitter;
 
+use self::profile::{read_session_profile, spawn_profile_refresh, MoegirlProfile};
+use self::request::{build_context_for, form_params, send_with_context, RequestPurpose};
 use crate::error::ToolError;
-use crate::settings;
 
-/// 系统凭据存储的 service 名称
-const KEYRING_SERVICE: &str = "com.bearbin.mgp-vn-tool";
 /// 萌百 cookies 在凭据存储中的条目名
 const COOKIE_ENTRY: &str = "moegirl-cookies";
-/// 萌百 API 路径，用于 Cookie 的 Path 匹配
-const API_PATH: &str = "/api.php";
 /// 本地登录态检查使用的固定 URL
 const LOGIN_CHECK_URL: &str = "https://mzh.moegirl.org.cn/api.php";
 /// 需要跨应用启动持久化的登录凭据 Cookie
 const PERSISTENT_COOKIE_NAMES: &[&str] =
     &["moegirlSSOUserID", "moegirlSSOUserName", "moegirlSSOToken"];
 
-/// 萌百 API 默认域名（与前端设置项 moegirlApiHost 的默认值一致）
-const DEFAULT_MOEGIRL_HOST: &str = "mzh.moegirl.org.cn";
+/// 会话快照事件名：前端启动时先订阅事件，再读取初始快照
+const SESSION_EVENT: &str = "moegirl-session";
 
-/// 允许请求的萌百 API 域名白名单，防止域名设置被篡改后请求外发到非萌百站点
-const ALLOWED_MOEGIRL_HOSTS: &[&str] = &["mzh.moegirl.org.cn", "zh.moegirl.org.cn"];
+/// 会话快照：前端据此展示登录状态与用户资料
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoegirlSession {
+    /// 快照序号，登录、资料更新、退出或失效时递增；前端只采纳较新的快照
+    pub seq: u64,
+    /// 当前登录用户名，未登录为 null
+    pub username: Option<String>,
+    /// 与当前账号匹配的资料缓存，未命中时为 null
+    pub profile: Option<MoegirlProfile>,
+}
+
+/// 会话命令的返回值：快照 + 非阻断警告（如凭据清理失败）
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoegirlSessionUpdate {
+    pub session: MoegirlSession,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<ToolError>,
+}
 
 /// 从系统凭据存储加载 CookieStore
-fn load_cookie_store() -> CookieStore {
-    match Entry::new(KEYRING_SERVICE, COOKIE_ENTRY).and_then(|entry| entry.get_password()) {
+fn load_cookie_store(service: &str) -> CookieStore {
+    match Entry::new(service, COOKIE_ENTRY).and_then(|entry| entry.get_password()) {
         Ok(text) => load_cookie_store_json(&text),
         Err(keyring::Error::NoEntry) => CookieStore::default(),
         Err(e) => {
@@ -71,82 +85,13 @@ fn load_cookie_store_json(text: &str) -> CookieStore {
     store
 }
 
-/// CookieStore 跨请求共享，会话 Cookie 仅保留在内存中
-static COOKIE_STORE: OnceLock<Arc<CookieStoreMutex>> = OnceLock::new();
-
-/// 已持久化 Cookie 的序列化基准（启动时加载的快照或上次成功写入的结果），
-/// 用于检测是否需要重新写入
-static LAST_PERSISTED: Mutex<Option<String>> = Mutex::new(None);
-
-/// 初始化全局 CookieStore
-///
-/// 启动时将加载到的 Cookie 快照记为持久化基准：keyring 读取失败（其中内容未知）时
-/// 基准为空列表，后续未登录的成功请求不会把空 Cookie 覆盖写入凭据存储
-fn cookie_store() -> &'static Arc<CookieStoreMutex> {
-    COOKIE_STORE.get_or_init(|| {
-        let store = load_cookie_store();
-        if let Ok(snapshot) = serialize_persistent_cookies(&store) {
-            *LAST_PERSISTED.lock().expect("持久化状态锁中毒") = Some(snapshot);
-        }
-        Arc::new(CookieStoreMutex::new(store))
-    })
-}
-
-/// 将关键登录 Cookie 序列化为适合 keyring 限制的紧凑 JSON
-///
-/// 结果排序以保证序列化稳定，便于与上次写入内容比对检测变更。
-fn serialize_persistent_cookies(store: &CookieStore) -> Result<String, serde_json::Error> {
-    let mut headers: Vec<String> = store
-        .iter_unexpired()
-        .filter(|cookie| cookie.is_persistent() && PERSISTENT_COOKIE_NAMES.contains(&cookie.name()))
-        .map(|cookie| {
-            let raw: cookie_store::RawCookie<'static> = cookie.clone().into();
-            raw.to_string()
-        })
-        .collect();
-    headers.sort();
-    serde_json::to_string(&headers)
-}
-
-/// 将关键登录 Cookie 写入系统凭据存储，内容与基准一致时跳过
-///
-/// `force` 为 true 时跳过基准比对，用于登出等必须覆盖凭据存储的场景
-fn persist_cookies(force: bool) {
-    let json = {
-        let store = cookie_store()
-            .lock()
-            .expect("Cookie 锁中毒，数据可能不一致");
-        match serialize_persistent_cookies(&store) {
-            Ok(json) => json,
-            Err(e) => {
-                log::warn!("Cookie 序列化失败: {e}");
-                return;
-            }
-        }
-    };
-    if !force
-        && LAST_PERSISTED
-            .lock()
-            .expect("持久化状态锁中毒")
-            .as_deref()
-            == Some(json.as_str())
-    {
-        return;
-    }
-    let entry = match Entry::new(KEYRING_SERVICE, COOKIE_ENTRY) {
-        Ok(e) => e,
-        Err(e) => {
-            log::warn!("无法访问系统凭据存储，cookies 未持久化: {e}");
-            return;
-        }
-    };
-    // 写失败时不更新 LAST_PERSISTED，下次成功响应后会重新尝试写入
-    match entry.set_password(&json) {
-        Ok(()) => {
-            *LAST_PERSISTED.lock().expect("持久化状态锁中毒") = Some(json);
-        }
-        Err(e) => log::warn!("Cookie 持久化失败: {e}"),
-    }
+/// 读取指定 Cookie 的明文值（未过期且适用于萌百 API）
+fn cookie_value(store: &CookieStore, name: &str) -> Option<String> {
+    let url = Url::parse(LOGIN_CHECK_URL).expect("固定的萌百登录检查 URL 必须合法");
+    store
+        .get_request_values(&url)
+        .find(|(key, value)| *key == name && !value.is_empty())
+        .map(|(_, value)| value.to_string())
 }
 
 /// 从适用于萌百 API 的未过期 Cookie 中读取登录用户名
@@ -171,279 +116,274 @@ fn login_username(store: &CookieStore) -> Option<String> {
     )
 }
 
-/// 检查当前是否已登录，返回用户名或 null
-#[tauri::command]
-pub fn moegirl_check_login() -> Option<String> {
-    let store = cookie_store()
-        .lock()
-        .expect("Cookie 锁中毒，数据可能不一致");
-    login_username(&store)
+/// 将关键登录 Cookie 序列化为适合 keyring 限制的紧凑 JSON
+///
+/// 结果排序以保证序列化稳定，便于与上次写入内容比对检测变更。
+fn serialize_persistent_cookies(store: &CookieStore) -> Result<String, serde_json::Error> {
+    let mut headers: Vec<String> = store
+        .iter_unexpired()
+        .filter(|cookie| cookie.is_persistent() && PERSISTENT_COOKIE_NAMES.contains(&cookie.name()))
+        .map(|cookie| {
+            let raw: cookie_store::RawCookie<'static> = cookie.clone().into();
+            raw.to_string()
+        })
+        .collect();
+    headers.sort();
+    serde_json::to_string(&headers)
 }
 
-/// 把 (键, 值) 列表转为请求参数 map，萌百各命令构造参数时使用
-pub(crate) fn json_params(list: &[(&str, serde_json::Value)]) -> HashMap<String, serde_json::Value> {
-    list.iter()
-        .map(|(k, v)| ((*k).to_string(), v.clone()))
-        .collect()
+/// 一次登录会话：请求上下文持有发起时的会话，切换后旧容器只影响自身
+struct Session {
+    /// 会话标识，每次切换递增；请求在重试与分页前比对以结束旧请求
+    id: u64,
+    /// 会话 Cookie 容器，登录凭据只在本容器内更新
+    jar: Arc<CookieStoreMutex>,
+    /// 会话用户名（Cookie 解码或资料查询返回的规范用户名）
+    username: RwLock<Option<String>>,
+    /// 萌百账号 ID（SSO Cookie），用于匹配资料缓存
+    user_id: Option<String>,
+    profile_fetching: AtomicBool,
+    profile_retry_pending: AtomicBool,
 }
 
-/// 萌百请求的执行上下文：同一批量查询内复用 client 与 URL，避免逐请求重建
-pub(crate) struct MoegirlRequestContext {
-    client: reqwest::Client,
-    url: Url,
-    /// 失败重试次数
-    max_retries: u32,
-    /// 重试间隔（毫秒）
-    retry_delay_ms: u64,
-    /// 请求超时（秒）
-    timeout_secs: u64,
-}
-
-/// 构建萌百请求上下文：从设置存储读取域名、User-Agent、超时与重试配置并校验域名白名单；
-/// User-Agent 缺失或为空时回退到 [`crate::http`] 的统一标识
-pub(crate) fn build_request_context(
-    app: &tauri::AppHandle,
-) -> Result<MoegirlRequestContext, ToolError> {
-    let max_retries = settings::get_f64(app, "moegirlRetries")
-        .map(|v| v as u32)
-        .unwrap_or(1);
-    let retry_delay_ms = settings::get_f64(app, "moegirlRetryDelay")
-        .map(|v| v as u64)
-        .unwrap_or(1000);
-    // 批量查询单批最多 500 标题，超时上限较其他数据源放宽
-    let timeout_secs = settings::get_f64(app, "moegirlTimeout")
-        .filter(|v| v.is_finite())
-        .map(|v| v.clamp(5.0, 300.0) as u64)
-        .unwrap_or(30);
-
-    // 校验域名白名单，避免域名设置被篡改后请求外发到非萌百站点
-    let host = settings::get_string(app, "moegirlApiHost")
-        .unwrap_or_else(|| DEFAULT_MOEGIRL_HOST.to_string());
-    if !ALLOWED_MOEGIRL_HOSTS.contains(&host.as_str()) {
-        return Err(ToolError::new(
-            "moegirl_invalid_host",
-            [("host", json!(host))],
-            format!("非法的萌百域名: {host}"),
-        ));
+impl Session {
+    /// 从账号 Cookie 读取会话身份。
+    fn new(id: u64, jar: Arc<CookieStoreMutex>) -> Self {
+        let (username, user_id) = {
+            let store = jar.lock().expect("Cookie 锁中毒，数据可能不一致");
+            (
+                login_username(&store),
+                cookie_value(&store, "moegirlSSOUserID"),
+            )
+        };
+        Self {
+            id,
+            jar,
+            username: RwLock::new(username),
+            user_id,
+            profile_fetching: AtomicBool::new(false),
+            profile_retry_pending: AtomicBool::new(false),
+        }
     }
-    let url = Url::parse(&format!("https://{host}{API_PATH}"))
-        .map_err(|e| ToolError::raw(format!("萌百 API URL 构建失败: {e}")))?;
 
-    // 构建请求头
-    let mut headers = HeaderMap::new();
-    let user_agent = settings::get_string(app, "moegirlUserAgent")
-        .filter(|ua| !ua.is_empty())
-        .unwrap_or_else(crate::http::default_user_agent);
-    if let Ok(hv) = HeaderValue::from_str(&user_agent) {
-        headers.insert(USER_AGENT, hv);
+    /// 当前会话用户名，未登录时返回 None
+    fn username(&self) -> Option<String> {
+        self.username
+            .read()
+            .expect("会话用户名锁中毒")
+            .clone()
+            .filter(|name| !name.is_empty())
     }
-    let client = reqwest::Client::builder()
-        .default_headers(headers)
-        .cookie_provider(Arc::clone(cookie_store()))
-        .timeout(std::time::Duration::from_secs(timeout_secs))
-        .build()?;
 
-    Ok(MoegirlRequestContext {
-        client,
-        url,
-        max_retries,
-        retry_delay_ms,
-        timeout_secs,
+    /// 用站点返回的规范用户名更新会话
+    fn set_username(&self, username: String) {
+        *self.username.write().expect("会话用户名锁中毒") = Some(username);
+    }
+}
+
+struct MoegirlState {
+    /// 当前会话
+    current: RwLock<Arc<Session>>,
+    /// 下一个会话标识
+    next_id: AtomicU64,
+    /// 当前已发布的快照序号
+    seq: AtomicU64,
+    /// 串行登录、退出/失效清理与资料缓存提交
+    transition: tokio::sync::Mutex<()>,
+    /// 凭据存储写入基准
+    persisted: Mutex<Option<String>>,
+}
+
+/// 全局会话状态，首次访问时从凭据存储恢复 Cookie
+fn state(app: &tauri::AppHandle) -> &'static MoegirlState {
+    static STATE: OnceLock<MoegirlState> = OnceLock::new();
+    STATE.get_or_init(|| {
+        let jar = Arc::new(CookieStoreMutex::new(load_cookie_store(
+            &app.config().identifier,
+        )));
+        let baseline = {
+            let store = jar.lock().expect("Cookie 锁中毒，数据可能不一致");
+            serialize_persistent_cookies(&store).ok()
+        };
+        MoegirlState {
+            current: RwLock::new(Arc::new(Session::new(1, jar))),
+            next_id: AtomicU64::new(2),
+            seq: AtomicU64::new(1),
+            transition: tokio::sync::Mutex::new(()),
+            persisted: Mutex::new(baseline),
+        }
     })
 }
 
-/// 以给定上下文发送一次萌百 API 请求，自动携带 cookie、补全默认参数并按配置重试
-pub(crate) async fn send_with_context(
-    ctx: &MoegirlRequestContext,
-    method: &str,
-    params: &HashMap<String, serde_json::Value>,
-) -> Result<serde_json::Value, ToolError> {
-    let max_retries = ctx.max_retries;
-    let retry_delay = ctx.retry_delay_ms;
-    let timeout_secs = ctx.timeout_secs;
-    let url = &ctx.url;
-
-    // 将参数值转为字符串，数组用 | 拼接，并添加默认参数
-    let mut string_params: HashMap<String, String> = HashMap::new();
-    for (key, value) in params {
-        let s = match value {
-            serde_json::Value::String(s) => s.clone(),
-            serde_json::Value::Number(n) => n.to_string(),
-            serde_json::Value::Bool(b) => b.to_string(),
-            serde_json::Value::Array(arr) => arr
-                .iter()
-                .map(|v| match v {
-                    serde_json::Value::String(s) => s.clone(),
-                    serde_json::Value::Number(n) => n.to_string(),
-                    _ => v.to_string(),
-                })
-                .collect::<Vec<_>>()
-                .join("|"),
-            serde_json::Value::Null => continue,
-            _ => value.to_string(),
-        };
-        string_params.insert(key.clone(), s);
-    }
-    // 没有 format 参数时，默认传入 json ；格式为 json 时，添加 utf8 和 formatversion 参数
-    string_params
-        .entry("format".to_string())
-        .or_insert_with(|| "json".to_string());
-    if string_params.get("format").map(String::as_str) == Some("json") {
-        string_params
-            .entry("utf8".to_string())
-            .or_insert_with(|| "1".to_string());
-        string_params
-            .entry("formatversion".to_string())
-            .or_insert_with(|| "2".to_string());
-    }
-
-    let mut last_error = String::new();
-    // 最后一次失败是否为超时，用于区分最终错误码
-    let mut last_error_is_timeout = false;
-    let attempts = max_retries + 1;
-
-    for attempt in 0..attempts {
-        if attempt > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(retry_delay)).await;
-        }
-
-        let request = match method.to_uppercase().as_str() {
-            "GET" => ctx.client.get(url.clone()).query(&string_params),
-            "POST" => ctx.client.post(url.clone()).form(&string_params),
-            _ => {
-                return Err(ToolError::new(
-                    "moegirl_unsupported_method",
-                    [("method", json!(method))],
-                    format!("Unsupported method: {method}"),
-                ));
-            }
-        };
-        let resp = request.send().await;
-
-        let resp = match resp {
-            Ok(r) => r,
-            Err(e) => {
-                last_error = e.to_string();
-                last_error_is_timeout = e.is_timeout();
-                log::error!(
-                    "萌娘百科请求失败（第 {} 次）\n  URL: {url}\n  方法: {method}\n  错误: {last_error}",
-                    attempt + 1
-                );
-                continue;
-            }
-        };
-
-        let status = resp.status();
-        // 响应体读取失败（含读取阶段超时）同样计入重试
-        let text = match resp.text().await {
-            Ok(text) => text,
-            Err(e) => {
-                last_error = e.to_string();
-                last_error_is_timeout = e.is_timeout();
-                log::error!(
-                    "萌娘百科请求失败（第 {} 次）\n  URL: {url}\n  方法: {method}\n  错误: {last_error}",
-                    attempt + 1
-                );
-                continue;
-            }
-        };
-
-        // HTTP 非 2xx 时重试
-        if !status.is_success() {
-            last_error = format!("HTTP {status}: {text}");
-            last_error_is_timeout = false;
-            log::error!(
-                "萌娘百科请求失败（第 {} 次）\n  URL: {url}\n  方法: {method}\n  状态码: {status}\n  响应: {text}",
-                attempt + 1
-            );
-            continue;
-        }
-
-        persist_cookies(false);
-
-        let data: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
-            ToolError::new(
-                "moegirl_non_json_response",
-                [("detail", json!(text))],
-                format!("非 JSON 响应: {text}"),
-            )
-        })?;
-
-        // 检查 API 级别错误（MediaWiki 即使 HTTP 200 也可能包含 error 字段）
-        if let Some(error) = data.get("error") {
-            let code = error
-                .get("code")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            let info = error
-                .get("info")
-                .and_then(|v| v.as_str())
-                .unwrap_or("未知错误");
-            log::error!(
-                "萌娘百科 API 错误\n  URL: {url}\n  方法: {method}\n  错误码: {code}\n  信息: {info}"
-            );
-            return Err(ToolError::new(
-                "moegirl_api_error",
-                [("code", json!(code)), ("info", json!(info))],
-                format!("萌娘百科 API 错误 [{code}]: {info}"),
-            ));
-        }
-
-        return Ok(data);
-    }
-
-    log::error!(
-        "萌娘百科请求失败（重试 {max_retries} 次后）\n  URL: {url}\n  方法: {method}\n  最后错误: {last_error}"
-    );
-    let err = if last_error_is_timeout {
-        ToolError::new(
-            "moegirl_timeout",
-            [("seconds", json!(timeout_secs))],
-            format!("请求超时（{timeout_secs}秒）"),
-        )
-    } else {
-        ToolError::new(
-            "moegirl_request_failed",
-            [
-                ("retries", json!(max_retries)),
-                ("detail", json!(last_error)),
-            ],
-            format!("请求失败（重试 {max_retries} 次后）: {last_error}"),
-        )
-    };
-    Err(err)
+/// 当前会话快照（克隆句柄，供请求上下文持有）
+fn current_session(app: &tauri::AppHandle) -> Arc<Session> {
+    state(app).current.read().expect("会话锁中毒").clone()
 }
 
-/// 向萌娘百科 API 发送请求
-#[tauri::command]
-pub async fn moegirl_request(
-    app: tauri::AppHandle,
-    method: String,
-    params: HashMap<String, serde_json::Value>,
-) -> Result<serde_json::Value, ToolError> {
-    let ctx = build_request_context(&app)?;
-    send_with_context(&ctx, &method, &params).await
+/// 当前会话标识，用于判断请求是否已过期
+fn current_session_id(app: &tauri::AppHandle) -> u64 {
+    current_session(app).id
 }
 
-/// 登录萌娘百科：获取登录 token 并提交 clientlogin，成功时返回用户名
+/// 会话已切换时用于结束旧请求的错误
+fn session_changed_error() -> ToolError {
+    ToolError::new("moegirl_session_changed", [], "登录状态已变化，请重试")
+}
+
+/// 将关键登录 Cookie 写入系统凭据存储，内容与基准一致时跳过
 ///
-/// 失败原因按 MediaWiki 原文透传，不做简繁转换，避免改变服务端语义。
+/// 只写入当前会话：退出或切换账号后，旧容器收到的 Set-Cookie 不再落盘。
+/// `force` 为 true 时跳过基准比对，用于登录成功等必须覆盖凭据存储的场景。
+fn persist_cookies(app: &tauri::AppHandle, session: &Arc<Session>, force: bool) {
+    let mut persisted = state(app).persisted.lock().expect("持久化状态锁中毒");
+    if current_session_id(app) != session.id {
+        return;
+    }
+    // 在写入锁内读取容器，避免较早的 Cookie 快照覆盖较新的写入。
+    let json = {
+        let store = session.jar.lock().expect("Cookie 锁中毒，数据可能不一致");
+        match serialize_persistent_cookies(&store) {
+            Ok(json) => json,
+            Err(e) => {
+                log::warn!("Cookie 序列化失败: {e}");
+                return;
+            }
+        }
+    };
+    if !force && persisted.as_deref() == Some(json.as_str()) {
+        return;
+    }
+    let entry = match Entry::new(&app.config().identifier, COOKIE_ENTRY) {
+        Ok(e) => e,
+        Err(e) => {
+            log::warn!("无法访问系统凭据存储，cookies 未持久化: {e}");
+            return;
+        }
+    };
+    // 写失败时不更新基准，下次成功响应后会重新尝试写入
+    match entry.set_password(&json) {
+        Ok(()) => *persisted = Some(json),
+        Err(e) => log::warn!("Cookie 持久化失败: {e}"),
+    }
+}
+
+/// 清空凭据存储中的萌百 Cookie
+///
+/// 退出与失效共用：即使清理失败，调用方仍会切换为已退出状态，
+/// 返回的警告用于提示下次启动可能读到旧凭据。
+fn clear_persisted_cookies(app: &tauri::AppHandle) -> Option<ToolError> {
+    let mut persisted = state(app).persisted.lock().expect("持久化状态锁中毒");
+    let result = Entry::new(&app.config().identifier, COOKIE_ENTRY)
+        .and_then(|entry| entry.set_password("[]"));
+    match result {
+        Ok(()) => {
+            *persisted = Some("[]".to_string());
+            None
+        }
+        Err(e) => {
+            log::warn!("清除凭据存储中的萌百 Cookie 失败: {e}");
+            Some(ToolError::new(
+                "moegirl_keyring_cleanup_failed",
+                [("detail", json!(e.to_string()))],
+                format!("无法清除系统凭据存储中的萌百登录凭据，下次启动可能仍读到旧账号: {e}"),
+            ))
+        }
+    }
+}
+
+/// 构造当前会话的快照；`seq` 由调用方给出（发布时递增，读取时取当前值）
+fn snapshot(app: &tauri::AppHandle, seq: u64) -> MoegirlSession {
+    let session = current_session(app);
+    let username = session.username();
+    let profile = read_session_profile(app, &session, username.as_deref());
+    MoegirlSession {
+        seq,
+        username,
+        profile,
+    }
+}
+
+/// 递增快照序号并发布会话事件
+fn publish_session(app: &tauri::AppHandle, warning: Option<ToolError>) -> MoegirlSessionUpdate {
+    let seq = state(app).seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let payload = MoegirlSessionUpdate {
+        session: snapshot(app, seq),
+        warning,
+    };
+    if let Err(e) = app.emit(SESSION_EVENT, &payload) {
+        log::warn!("发布萌百会话事件失败: {e}");
+    }
+    payload
+}
+
+/// 读取当前快照（不递增序号），供命令返回
+fn current_snapshot(app: &tauri::AppHandle) -> MoegirlSessionUpdate {
+    MoegirlSessionUpdate {
+        session: snapshot(app, state(app).seq.load(Ordering::SeqCst)),
+        warning: None,
+    }
+}
+
+/// 结束会话：切换到新的空容器并清理凭据存储
+///
+/// 退出与失效共用本逻辑；`expired_id` 用于失效场景，会话已被其他操作切换时直接返回。
+async fn end_session(app: &tauri::AppHandle, expired_id: Option<u64>) -> MoegirlSessionUpdate {
+    let state = state(app);
+    let _guard = state.transition.lock().await;
+    if let Some(id) = expired_id {
+        if current_session_id(app) != id {
+            return current_snapshot(app);
+        }
+    }
+    let session = Arc::new(Session::new(
+        state.next_id.fetch_add(1, Ordering::SeqCst),
+        Arc::new(CookieStoreMutex::new(CookieStore::default())),
+    ));
+    *state.current.write().expect("会话锁中毒") = session;
+    publish_session(app, clear_persisted_cookies(app))
+}
+
+/// 服务端明确判定当前账号已退出登录时清理会话
+async fn invalidate_session(app: &tauri::AppHandle, expired: &Arc<Session>) {
+    end_session(app, Some(expired.id)).await;
+}
+
+/// 读取当前会话快照；已登录但缺少资料时异步补取
+#[tauri::command]
+pub async fn moegirl_session(app: tauri::AppHandle) -> MoegirlSessionUpdate {
+    let _guard = state(&app).transition.lock().await;
+    let update = current_snapshot(&app);
+    if update.session.profile.is_none() {
+        spawn_profile_refresh(&app, current_session(&app));
+    }
+    update
+}
+
+/// 登录萌娘百科：获取登录 token 并提交 clientlogin，成功时切换到新会话
+///
+/// 登录使用独立容器，只有成功时才将它设为当前会话；失败原因按 MediaWiki 原文透传，
+/// 不做简繁转换，避免改变服务端语义。登录先发布已确认的会话，再异步获取资料。
 #[tauri::command]
 pub async fn moegirl_login(
     app: tauri::AppHandle,
     username: String,
     password: String,
-) -> Result<String, ToolError> {
+) -> Result<MoegirlSessionUpdate, ToolError> {
+    let state = state(&app);
+    // 串行化登录与退出：期间发生的退出会等待本次登录结束，再清空结果
+    let _guard = state.transition.lock().await;
+
+    // 独立容器：不继承当前 Cookie，登录过程中的 Set-Cookie 只写入新容器
+    let login_session = Arc::new(Session::new(
+        current_session_id(&app),
+        Arc::new(CookieStoreMutex::new(CookieStore::default())),
+    ));
+    let ctx = build_context_for(&app, Arc::clone(&login_session), RequestPurpose::Login)?;
+
     // login token 为一次性凭据，随登录请求消耗，无需缓存
-    let ctx = build_request_context(&app)?;
     let token_res = send_with_context(
         &ctx,
-        "POST",
-        &json_params(&[
-            ("action", json!("query")),
-            ("meta", json!("tokens")),
-            ("type", json!("login")),
-        ]),
+        &form_params([("action", "query"), ("meta", "tokens"), ("type", "login")]),
     )
     .await?;
     let logintoken = token_res
@@ -459,14 +399,13 @@ pub async fn moegirl_login(
 
     let login_res = send_with_context(
         &ctx,
-        "POST",
-        &json_params(&[
-            ("action", json!("clientlogin")),
-            ("username", json!(username.clone())),
-            ("password", json!(password)),
-            ("rememberMe", json!("1")),
-            ("loginreturnurl", json!(LOGIN_CHECK_URL)),
-            ("logintoken", json!(logintoken)),
+        &form_params([
+            ("action", "clientlogin"),
+            ("username", &username),
+            ("password", &password),
+            ("rememberMe", "1"),
+            ("loginreturnurl", LOGIN_CHECK_URL),
+            ("logintoken", logintoken),
         ]),
     )
     .await;
@@ -489,18 +428,29 @@ pub async fn moegirl_login(
     let status = clientlogin
         .and_then(|c| c.get("status"))
         .and_then(serde_json::Value::as_str);
-    if status == Some("PASS") {
-        return Ok(clientlogin
-            .and_then(|c| c.get("username"))
+    if status != Some("PASS") {
+        let message = clientlogin
+            .and_then(|c| c.get("message"))
             .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or(username));
+            .unwrap_or_default();
+        return Err(login_failure(message));
     }
-    let message = clientlogin
-        .and_then(|c| c.get("message"))
+    let confirmed = clientlogin
+        .and_then(|c| c.get("username"))
         .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    Err(login_failure(message))
+        .map(str::to_string)
+        .unwrap_or(username);
+
+    let session = Arc::new(Session::new(
+        state.next_id.fetch_add(1, Ordering::SeqCst),
+        Arc::clone(&login_session.jar),
+    ));
+    session.set_username(confirmed);
+    *state.current.write().expect("会话锁中毒") = Arc::clone(&session);
+    persist_cookies(&app, &session, true);
+    let update = publish_session(&app, None);
+    spawn_profile_refresh(&app, session);
+    Ok(update)
 }
 
 /// 生成登录失败错误：有服务端原因时原文透传，无原因时用错误码交由前端翻译
@@ -512,27 +462,38 @@ fn login_failure(message: &str) -> ToolError {
     }
 }
 
-/// 清除内存和凭据存储中的 cookie，实现登出
+/// 退出登录：清空内存和凭据存储中的 cookie
+///
+/// 凭据清理失败不影响界面切换为已退出，警告随返回值与事件提示用户。
 #[tauri::command]
-pub fn moegirl_logout() {
-    cookie_store()
-        .lock()
-        .expect("Cookie 锁中毒，数据可能不一致")
-        .clear();
-    // 登出是用户显式操作，强制写入空 cookie 列表，覆盖凭据存储中的旧数据
-    persist_cookies(true);
+pub async fn moegirl_logout(app: tauri::AppHandle) -> MoegirlSessionUpdate {
+    end_session(&app, None).await
 }
 
 #[cfg(test)]
 mod tests {
     use cookie_store::CookieStore;
     use reqwest::Url;
+    use std::sync::{atomic::Ordering, Arc};
 
-    use super::{load_cookie_store_json, login_username, serialize_persistent_cookies};
+    use reqwest_cookie_store::CookieStoreMutex;
+
+    use super::profile::{profile_matches, CachedProfile};
+    use super::{load_cookie_store_json, login_username, serialize_persistent_cookies, Session};
 
     /// 构造测试使用的萌百 API URL
     fn test_url() -> Url {
         Url::parse("https://mzh.moegirl.org.cn/api.php").unwrap()
+    }
+
+    /// 构造指定账号 ID 的测试会话
+    fn test_session(user_id: Option<&str>, username: Option<&str>) -> Session {
+        let mut session = Session::new(1, Arc::new(CookieStoreMutex::new(CookieStore::default())));
+        session.user_id = user_id.map(str::to_owned);
+        if let Some(username) = username {
+            session.set_username(username.to_owned());
+        }
+        session
     }
 
     /// 验证 keyring 格式仅保存长期 SSO Cookie，且大小低于 Windows 凭据限制
@@ -619,5 +580,45 @@ mod tests {
             )
             .unwrap();
         assert_eq!(login_username(&store), Some("BearBot".to_string()));
+    }
+
+    /// 验证资料缓存优先按账号 ID 匹配，缺少 ID 时按规范用户名匹配
+    #[test]
+    fn matches_profile_by_account_id_then_username() {
+        let profile: CachedProfile = serde_json::from_value(serde_json::json!({
+            "userId": "882152",
+            "username": "BearBot",
+            "groups": [],
+            "rights": [],
+        }))
+        .unwrap();
+
+        let by_id = test_session(Some("882152"), Some("BearBot"));
+        assert!(profile_matches(&profile, &by_id, Some("BearBot")));
+
+        // 账号 ID 不同时不匹配，即使用户名相同
+        let other_id = test_session(Some("100"), Some("BearBot"));
+        assert!(!profile_matches(&profile, &other_id, Some("BearBot")));
+
+        // 会话缺少账号 ID 时回退用户名匹配
+        let by_name = test_session(None, Some("BearBot"));
+        assert!(profile_matches(&profile, &by_name, Some("BearBot")));
+        let another_name = test_session(None, Some("Other"));
+        assert!(!profile_matches(&profile, &another_name, Some("Other")));
+
+        // 未登录时不匹配任何缓存
+        let anonymous = test_session(None, None);
+        assert!(!profile_matches(&profile, &anonymous, None));
+    }
+
+    /// 旧账号正在补取资料时，新会话仍可独立开始补取。
+    #[test]
+    fn isolates_profile_fetch_per_session() {
+        let old = test_session(Some("1"), Some("旧账号"));
+        let new = test_session(Some("2"), Some("新账号"));
+        old.profile_fetching.store(true, Ordering::Release);
+        old.profile_retry_pending.store(true, Ordering::Release);
+        assert!(!new.profile_fetching.load(Ordering::Acquire));
+        assert!(!new.profile_retry_pending.load(Ordering::Acquire));
     }
 }

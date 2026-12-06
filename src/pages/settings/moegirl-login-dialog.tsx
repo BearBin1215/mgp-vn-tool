@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { App, Modal, Form, Input, Alert } from 'antd';
 import { useTranslation } from 'react-i18next';
-import { useSettingsStore } from '@/stores/settings-store';
+import { useMoegirlStore } from '@/stores/moegirl-store';
 import { formatError } from '@/utils/error';
 
 interface MoegirlLoginDialogProps {
@@ -11,7 +11,7 @@ interface MoegirlLoginDialogProps {
 
 /** 登录萌百弹窗 */
 export default function MoegirlLoginDialog({ open, onClose }: MoegirlLoginDialogProps) {
-  const loginMoegirl = useSettingsStore((state) => state.loginMoegirl);
+  const login = useMoegirlStore((state) => state.login);
   const { t } = useTranslation();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -25,7 +25,7 @@ export default function MoegirlLoginDialog({ open, onClose }: MoegirlLoginDialog
     setLoading(true);
 
     try {
-      await loginMoegirl(username, password);
+      await login(username, password);
       message.success(t('登录成功'));
       form.resetFields();
       setUsername('');

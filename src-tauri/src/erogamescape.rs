@@ -1,51 +1,80 @@
 //! 批评空间（ErogameScape）数据查询模块
-///
-/// 批评空间通过 POST 请求提交 SQL 语句，返回包含查询结果的 HTML 页面
+//!
+//! 批评空间通过 POST 请求提交 SQL 语句，返回包含查询结果的 HTML 页面。
+
+pub(crate) mod music;
+
 use std::collections::HashMap;
 
-use futures_util::stream::StreamExt;
-use scraper::Element;
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::error::ToolError;
 use crate::settings;
 
+/// 批评空间用该日期表示发售日待定。
+pub(crate) const PENDING_SELL_DATE: &str = "2050-01-01";
+
 /// 批评空间连接配置
 struct ErogamescapeSettings {
     /// 批评空间地址（原站或镜像站）
     url: String,
-    /// 镜像站用户名
-    username: Option<String>,
-    /// 镜像站密码
-    password: Option<String>,
+    /// 镜像站登录凭证
+    credentials: Option<MirrorCredentials>,
     /// 请求超时时长（秒）
     timeout: u64,
 }
 
-/// 从 Tauri Store 读取批评空间连接配置
-fn read_settings(app: &tauri::AppHandle) -> Result<ErogamescapeSettings, ToolError> {
-    let store = settings::store(app)?;
+#[derive(serde::Deserialize)]
+struct MirrorCredentials {
+    username: String,
+    password: String,
+}
 
-    let url = store
-        .get("erogamescapeUrl")
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
+impl ErogamescapeSettings {
+    /// 创建使用当前请求超时设置的客户端。
+    fn client(&self) -> Result<reqwest::Client, reqwest::Error> {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(self.timeout))
+            .build()
+    }
+
+    /// 已配置完整凭证时，为请求加上 Basic Auth。
+    fn authenticate(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.credentials {
+            Some(credentials) => {
+                request.basic_auth(&credentials.username, Some(&credentials.password))
+            }
+            None => request,
+        }
+    }
+}
+
+/// 从同一份设置快照读取镜像站账号和密码。
+fn read_settings(app: &tauri::AppHandle) -> Result<ErogamescapeSettings, ToolError> {
+    let mut saved: HashMap<_, _> = settings::store(app)?.entries().into_iter().collect();
+    let credentials = saved
+        .remove("erogamescapeCredentials")
+        .and_then(|value| serde_json::from_value(value).ok());
+    let get_string = |key| saved.get(key).and_then(Value::as_str).map(str::to_owned);
+
+    let url = get_string("erogamescapeUrl")
         .unwrap_or_else(|| "http://erogamescape.dyndns.org/~ap2/ero/toukei_kaiseki".to_string());
-    let username = store
-        .get("erogamescapeUsername")
-        .and_then(|v| v.as_str().map(String::from));
-    let password = store
-        .get("erogamescapePassword")
-        .and_then(|v| v.as_str().map(String::from));
-    let timeout = store
+    let credentials = credentials.or_else(|| {
+        Some(MirrorCredentials {
+            username: get_string("erogamescapeUsername")?,
+            password: get_string("erogamescapePassword")?,
+        })
+    });
+    let timeout = saved
         .get("erogamescapeTimeout")
-        .and_then(|v| v.as_f64())
+        .and_then(Value::as_f64)
         .map(|v| v.max(1.0) as u64)
         .unwrap_or(30);
 
     Ok(ErogamescapeSettings {
         url,
-        username,
-        password,
+        credentials,
         timeout,
     })
 }
@@ -64,17 +93,8 @@ async fn post_sql(app: &tauri::AppHandle, sql: &str) -> Result<(u16, String), To
     );
     let timeout = settings.timeout;
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(timeout))
-        .build()?;
-
-    let mut req = client.post(&sql_url).form(&[("sql", sql)]);
-
-    // 镜像站需要 HTTP Basic Auth 认证
-    if let (Some(user), Some(pass)) = (&settings.username, &settings.password) {
-        req = req.basic_auth(user, Some(pass.as_str()));
-    }
-
+    let client = settings.client()?;
+    let req = settings.authenticate(client.post(&sql_url).form(&[("sql", sql)]));
     let resp = req.send().await.map_err(|e| {
         let err = if e.is_timeout() {
             ToolError::new(
@@ -229,20 +249,14 @@ fn escape_sql_like(keyword: &str) -> String {
 pub async fn check_connectivity(app: tauri::AppHandle) -> Result<Value, ToolError> {
     let settings = read_settings(&app)?;
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(settings.timeout))
-        .build()?;
+    let client = settings.client()?;
 
     // 向 SQL 执行页而非主页发请求，降低服务器压力并减少响应体积
     let sql_url = format!(
         "{}/sql_for_erogamer_form.php",
         settings.url.trim_end_matches('/')
     );
-    let mut req = client.get(&sql_url);
-    // 镜像站需要 HTTP Basic Auth 认证
-    if let (Some(user), Some(pass)) = (&settings.username, &settings.password) {
-        req = req.basic_auth(user, Some(pass.as_str()));
-    }
+    let req = settings.authenticate(client.get(&sql_url));
 
     let resp = match req.send().await {
         Ok(r) => r,
@@ -286,33 +300,109 @@ pub async fn check_connectivity(app: tauri::AppHandle) -> Result<Value, ToolErro
     }))
 }
 
-/// 根据创作者 ID 查询其参与的作品，按职种分组返回
-///
-/// 职业类型（shubetu）编码：5=出演作品（声优），6=音乐
-/// 返回 `{ creatorInfo, acting: [...], music: [...] }`，其中：
-/// - creatorInfo: 创作者信息（name, furigana, url, twitterUsername, blog, blogTitle, pixiv）
-/// - 每条作品记录包含：
-///   - shubetuDetail: 担当区分（1=主要, 2=次要, 3=其他）
-///   - shubetuDetailName: 角色名/歌曲名等
-///   - gameName: 游戏名
-///   - sellDay: 发售日
-///   - model: 机型/平台
-#[tauri::command]
-pub async fn query_creator_works(
-    app: tauri::AppHandle,
-    creator_id: u64,
-) -> Result<Value, ToolError> {
-    Ok(wrap_response(|| do_query_creator_works(&app, creator_id)).await)
+/// 批评空间创作者参与单部作品的记录（出演/音乐）
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GameRecord {
+    /// 担当区分：1=主要，2=次要，3=其他
+    pub(crate) shubetu_detail: String,
+    /// 参与详情，例如声优配音角色名或歌曲名
+    pub(crate) shubetu_detail_name: String,
+    /// 游戏名
+    pub(crate) game_name: String,
+    /// 发售日期
+    pub(crate) sell_day: String,
+    /// 平台
+    pub(crate) model: String,
 }
 
-async fn do_query_creator_works(
+/// 批评空间创作者信息
+#[derive(Default)]
+pub(crate) struct CreatorInfo {
+    pub(crate) name: String,
+    /// 假名
+    pub(crate) furigana: String,
+    /// 个人主页地址
+    pub(crate) url: String,
+    /// X 用户名
+    pub(crate) twitter_username: String,
+    /// 个人博客地址
+    pub(crate) blog: String,
+    /// Pixiv ID
+    pub(crate) pixiv: String,
+}
+
+/// 游戏关联（Fan Disk / 追加篇 / 重制版）
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GameConnection {
+    pub(crate) kind: String,
+    pub(crate) subject_game_name: String,
+    pub(crate) object_game_name: String,
+}
+
+/// 批评空间创作者作品查询结果。序列化时只返回表格数据。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CreatorWorks {
+    pub(crate) acting: Vec<GameRecord>,
+    pub(crate) music: Vec<GameRecord>,
+    #[serde(skip_serializing)]
+    pub(crate) creator_info: CreatorInfo,
+    pub(crate) game_connections: Vec<GameConnection>,
+}
+
+/// 批评空间作品移植版信息
+pub(crate) struct WorkTransplant {
+    /// 移植版平台（批评空间 model）
+    pub(crate) model: String,
+    /// 移植版发售日期
+    pub(crate) sellday: String,
+    /// 移植版制作组织名
+    pub(crate) brand: String,
+}
+
+/// 批评空间 STAFF/CAST 记录
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StaffRecord {
+    /// 职种：1=原画 2=编剧 3=音乐 5=声优 6=歌手 7=其他
+    pub(crate) shubetu: String,
+    /// 担当区分：1=主要 2=次要 3=其他
+    pub(crate) shubetu_detail: String,
+    /// 职种细分名（声优为角色名，歌手为 `OP曲「曲名」` 格式）
+    pub(crate) shubetu_detail_name: String,
+    /// 创作者名
+    pub(crate) name: String,
+}
+
+/// 批评空间作品详情
+pub(crate) struct WorkDetail {
+    pub(crate) gamename: String,
+    pub(crate) sellday: String,
+    pub(crate) model: String,
+    pub(crate) shoukai: String,
+    pub(crate) dlsite_id: String,
+    pub(crate) dlsite_domain: String,
+    pub(crate) twitter: String,
+    pub(crate) brand: String,
+    pub(crate) transplants: Vec<WorkTransplant>,
+    pub(crate) sequels: Vec<String>,
+    pub(crate) staff: Vec<StaffRecord>,
+}
+
+/// 根据创作者 ID 查询其参与的作品，按职种分组返回
+///
+/// 职业类型（shubetu）编码：5=出演作品（声优），6=音乐。
+/// 每条作品记录同时返回担当区分、角色名/歌曲名、游戏名、发售日与平台。
+pub(crate) async fn do_query_creator_works(
     app: &tauri::AppHandle,
     creator_id: u64,
-) -> Result<Value, ToolError> {
+) -> Result<CreatorWorks, ToolError> {
     // 查询创作者信息及参与作品
     // game_id 仅后端内部使用，用于追加 Fan Disk/追加篇/重制版 关联查询，不输出到前端 GameRecord
     let sql = format!(
-        "SELECT c.name, c.furigana, c.url, c.twitter_username, c.blog, c.blog_title, c.pixiv, \
+        "SELECT c.name, c.furigana, c.url, c.twitter_username, c.blog, c.pixiv, \
          s.shubetu, s.shubetu_detail, s.shubetu_detail_name, \
          g.id AS game_id, g.gamename, g.sellday, g.model \
          FROM createrlist c \
@@ -328,40 +418,32 @@ async fn do_query_creator_works(
     let col_idx = build_col_idx(&columns);
 
     // 从第一行提取创作者信息（所有行的 c.* 字段相同）
-    let creator_info = if let Some(row) = rows.first() {
-        let get = |field: &str| -> String {
-            col_idx
-                .get(field)
-                .and_then(|&i| row.get(i))
-                .cloned()
-                .unwrap_or_default()
-        };
-        serde_json::json!({
-            "name": get("name"),
-            "furigana": get("furigana"),
-            "url": get("url"),
-            "twitterUsername": get("twitter_username"),
-            "blog": get("blog"),
-            "blogTitle": get("blog_title"),
-            "pixiv": get("pixiv"),
+    let creator_info = rows
+        .first()
+        .map(|row| {
+            let get = |field: &str| -> String {
+                col_idx
+                    .get(field)
+                    .and_then(|&i| row.get(i))
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            CreatorInfo {
+                name: get("name"),
+                furigana: get("furigana"),
+                url: get("url"),
+                twitter_username: get("twitter_username"),
+                blog: get("blog"),
+                pixiv: get("pixiv"),
+            }
         })
-    } else {
-        serde_json::json!({
-            "name": "",
-            "furigana": "",
-            "url": "",
-            "twitterUsername": "",
-            "blog": "",
-            "blogTitle": "",
-            "pixiv": "",
-        })
-    };
+        .unwrap_or_default();
 
     // 提取参与作品
     let shubetu_idx = col_idx.get("shubetu").copied().unwrap_or(0);
     let game_id_idx = col_idx.get("game_id").copied();
-    let mut acting_rows = Vec::new();
-    let mut music_rows = Vec::new();
+    let mut acting = Vec::new();
+    let mut music = Vec::new();
     // 收集本次结果集中的游戏 ID（去重），用于追加 Fan Disk/追加篇/重制版 关联查询
     let mut game_ids: Vec<String> = Vec::new();
     let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -387,17 +469,17 @@ async fn do_query_creator_works(
                 .unwrap_or("")
         };
 
-        let item = serde_json::json!({
-            "shubetuDetail": get("shubetu_detail"),
-            "shubetuDetailName": get("shubetu_detail_name"),
-            "gameName": get("gamename"),
-            "sellDay": get("sellday"),
-            "model": get("model"),
-        });
+        let record = GameRecord {
+            shubetu_detail: get("shubetu_detail").to_string(),
+            shubetu_detail_name: get("shubetu_detail_name").to_string(),
+            game_name: get("gamename").to_string(),
+            sell_day: get("sellday").to_string(),
+            model: get("model").to_string(),
+        };
 
         match row.get(shubetu_idx).map(|s| s.as_str()) {
-            Some("5") => acting_rows.push(item),
-            Some("6") => music_rows.push(item),
+            Some("5") => acting.push(record),
+            Some("6") => music.push(record),
             _ => {}
         }
     }
@@ -405,19 +487,22 @@ async fn do_query_creator_works(
     // 查询 Fan Disk/追加篇/重制版 关联（subject=衍生作品，object=原作）
     let game_connections = query_game_connections(app, &game_ids).await;
 
-    Ok(serde_json::json!({
-        "acting": acting_rows,
-        "music": music_rows,
-        "creatorInfo": creator_info,
-        "gameConnections": game_connections,
-    }))
+    Ok(CreatorWorks {
+        acting,
+        music,
+        creator_info,
+        game_connections,
+    })
 }
 
 /// 查询给定游戏 ID 列表的 Fan Disk / 追加篇 / 重制版 关联
 ///
-/// 关联方向：subject=衍生作品，object=原作。返回 `[{ kind, subjectGameName, objectGameName }]`。
+/// 关联方向：subject=衍生作品，object=原作。
 /// 查询失败时记录日志并返回空数组，不阻断主流程。
-async fn query_game_connections(app: &tauri::AppHandle, game_ids: &[String]) -> Vec<Value> {
+async fn query_game_connections(
+    app: &tauri::AppHandle,
+    game_ids: &[String],
+) -> Vec<GameConnection> {
     if game_ids.is_empty() {
         return Vec::new();
     }
@@ -446,20 +531,20 @@ async fn query_game_connections(app: &tauri::AppHandle, game_ids: &[String]) -> 
         let subject_idx = col_idx.get("subject_name").copied();
         let object_idx = col_idx.get("object_name").copied();
 
-        let connections: Vec<Value> = rows
+        let connections: Vec<GameConnection> = rows
             .iter()
             .filter_map(|row| {
                 let kind = kind_idx.and_then(|i| row.get(i))?;
                 let subject = subject_idx.and_then(|i| row.get(i))?;
                 let object = object_idx.and_then(|i| row.get(i))?;
-                Some(serde_json::json!({
-                    "kind": kind,
-                    "subjectGameName": subject,
-                    "objectGameName": object,
-                }))
+                Some(GameConnection {
+                    kind: kind.clone(),
+                    subject_game_name: subject.clone(),
+                    object_game_name: object.clone(),
+                })
             })
             .collect();
-        Ok::<Vec<Value>, ToolError>(connections)
+        Ok::<Vec<GameConnection>, ToolError>(connections)
     }
     .await;
 
@@ -483,10 +568,7 @@ pub async fn search_creators(app: tauri::AppHandle, keyword: String) -> Result<V
 async fn do_search_creators(app: &tauri::AppHandle, keyword: &str) -> Result<Value, ToolError> {
     // 转义单引号（关键词由用户输入）
     let safe_keyword = escape_sql_like(keyword);
-    // 使用 JOIN + GROUP BY 替代多个相关子查询，避免对每个候选 creater 重复扫描 shokushu 表：
-    // - INNER JOIN + shubetu IN (5,6) 一次扫描同时统计声优与音乐数
-    // - HAVING voice_count >= 1 过滤出有声优作品的创作者（等价于原 WHERE 子查询）
-    // - LIMIT 在聚合后应用，候选集已被 LIKE 收敛
+    // 同时统计出演和音乐记录。声优搜索只返回有出演记录的创作者。
     let sql = format!(
         "SELECT c.id, c.name, \
             SUM(CASE WHEN s.shubetu = 5 THEN 1 ELSE 0 END) AS voice_count, \
@@ -555,13 +637,27 @@ async fn do_search_games(app: &tauri::AppHandle, keyword: &str) -> Result<Value,
         .filter_map(|row| {
             let id = col_idx.get("id").and_then(|&i| row.get(i))?;
             let gamename = col_idx.get("gamename").and_then(|&i| row.get(i))?;
-            let sellday = col_idx.get("sellday").and_then(|&i| row.get(i));
+            let sellday = col_idx
+                .get("sellday")
+                .and_then(|&i| row.get(i))
+                .cloned()
+                .unwrap_or_default();
             let brand = col_idx.get("brand").and_then(|&i| row.get(i));
+            // 将批评空间的待定日期转换为独立状态，保留原日期供排序。
+            let date_status = if sellday == PENDING_SELL_DATE {
+                "pending"
+            } else if sellday.is_empty() {
+                "unknown"
+            } else {
+                "known"
+            };
             Some(serde_json::json!({
                 "id": id,
                 "gamename": gamename,
                 "sellday": sellday,
                 "brandname": brand,
+                "defaultTitle": crate::text::normalize_title_punctuation(gamename),
+                "dateStatus": date_status,
             }))
         })
         .collect();
@@ -575,12 +671,10 @@ async fn do_search_games(app: &tauri::AppHandle, keyword: &str) -> Result<Value,
 /// - transplants: 类型为 transplant 的移植作品（本作品为原作 game_object，移植版为 game_subject），
 ///   提供其平台 model 与制作组织 brand，用于补充平台与发行商字段
 /// - sequels: 类型为 sequel 的续作（本作品为原作 game_object，续作为 game_subject）的游戏名列表
-#[tauri::command]
-pub async fn query_work_detail(app: tauri::AppHandle, work_id: u64) -> Result<Value, ToolError> {
-    Ok(wrap_response(|| do_query_work_detail(&app, work_id)).await)
-}
-
-async fn do_query_work_detail(app: &tauri::AppHandle, work_id: u64) -> Result<Value, ToolError> {
+pub(crate) async fn do_query_work_detail(
+    app: &tauri::AppHandle,
+    work_id: u64,
+) -> Result<WorkDetail, ToolError> {
     // 作品自身信息：gamename/sellday/model/brand（brandlist JOIN 取制作组织名）
     // 额外取 shoukai(官网URL)/dlsite_id/dlsite_domain/twitter 用于外部链接章节
     let own_sql = format!(
@@ -637,7 +731,7 @@ async fn do_query_work_detail(app: &tauri::AppHandle, work_id: u64) -> Result<Va
         let sellday_idx = col_idx.get("sellday").copied();
         let brand_idx = col_idx.get("brand").copied();
 
-        let mut transplants: Vec<Value> = Vec::new();
+        let mut transplants: Vec<WorkTransplant> = Vec::new();
         let mut sequels: Vec<String> = Vec::new();
         for row in &rows {
             let kind = kind_idx
@@ -658,7 +752,11 @@ async fn do_query_work_detail(app: &tauri::AppHandle, work_id: u64) -> Result<Va
                         .and_then(|i| row.get(i))
                         .cloned()
                         .unwrap_or_default();
-                    transplants.push(serde_json::json!({ "model": m, "sellday": s, "brand": b }));
+                    transplants.push(WorkTransplant {
+                        model: m,
+                        sellday: s,
+                        brand: b,
+                    });
                 }
                 "sequel" => {
                     let name = gamename_idx
@@ -672,7 +770,7 @@ async fn do_query_work_detail(app: &tauri::AppHandle, work_id: u64) -> Result<Va
                 _ => {}
             }
         }
-        Ok::<(Vec<Value>, Vec<String>), ToolError>((transplants, sequels))
+        Ok::<(Vec<WorkTransplant>, Vec<String>), ToolError>((transplants, sequels))
     }
     .await;
 
@@ -701,7 +799,7 @@ async fn do_query_work_detail(app: &tauri::AppHandle, work_id: u64) -> Result<Va
         let detail_idx = col_idx.get("shubetu_detail").copied();
         let detail_name_idx = col_idx.get("shubetu_detail_name").copied();
         let name_idx = col_idx.get("staff_name").copied();
-        let staff: Vec<Value> = rows
+        let staff: Vec<StaffRecord> = rows
             .iter()
             .filter_map(|row| {
                 let shubetu = shubetu_idx.and_then(|i| row.get(i))?.clone();
@@ -717,15 +815,15 @@ async fn do_query_work_detail(app: &tauri::AppHandle, work_id: u64) -> Result<Va
                     .and_then(|i| row.get(i))
                     .cloned()
                     .unwrap_or_default();
-                Some(serde_json::json!({
-                    "shubetu": shubetu,
-                    "shubetuDetail": shubetu_detail,
-                    "shubetuDetailName": shubetu_detail_name,
-                    "name": name,
-                }))
+                Some(StaffRecord {
+                    shubetu,
+                    shubetu_detail,
+                    shubetu_detail_name,
+                    name,
+                })
             })
             .collect();
-        Ok::<Vec<Value>, ToolError>(staff)
+        Ok::<Vec<StaffRecord>, ToolError>(staff)
     }
     .await;
     let staff = match staff {
@@ -736,310 +834,24 @@ async fn do_query_work_detail(app: &tauri::AppHandle, work_id: u64) -> Result<Va
         }
     };
 
-    Ok(serde_json::json!({
-        "gamename": gamename,
-        "sellday": sellday,
-        "model": model,
-        "shoukai": shoukai,
-        "dlsiteId": dlsite_id,
-        "dlsiteDomain": dlsite_domain,
-        "twitter": twitter,
-        "brand": brand,
-        "transplants": transplants,
-        "sequels": sequels,
-        "staff": staff,
-    }))
-}
-
-/// 获取批评空间普通页面 HTML（非 SQL 接口），复用连接配置与认证
-///
-/// 与 `post_sql` 共用 `read_settings` 的 URL/认证/超时配置，但走 GET 请求直接获取页面。
-async fn fetch_page(app: &tauri::AppHandle, path: &str) -> Result<String, ToolError> {
-    let settings = read_settings(app)?;
-    let url = format!(
-        "{}/{}",
-        settings.url.trim_end_matches('/'),
-        path.trim_start_matches('/')
-    );
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(settings.timeout))
-        .build()?;
-    let mut req = client.get(&url);
-    if let (Some(user), Some(pass)) = (&settings.username, &settings.password) {
-        req = req.basic_auth(user, Some(pass.as_str()));
-    }
-    let resp = req.send().await.map_err(|e| {
-        if e.is_timeout() {
-            ToolError::new(
-                "ero_timeout",
-                [("seconds", json!(settings.timeout))],
-                format!("请求超时（{}秒）: {url}", settings.timeout),
-            )
-        } else {
-            ToolError::new(
-                "ero_request_failed",
-                [("detail", json!(format!("{url}: {e}")))],
-                format!("请求失败: {url}: {e}"),
-            )
-        }
-    })?;
-    let status = resp.status();
-    let text = resp.text().await?;
-    if status.is_success() {
-        Ok(text)
-    } else {
-        Err(ToolError::new(
-            "ero_page_http_error",
-            [("status", json!(status.to_string())), ("url", json!(url))],
-            format!("HTTP {status}: {url}"),
-        ))
-    }
-}
-
-/// 从作品页 HTML 的 `#music_summary_main` 解析音乐列表
-///
-/// 表格结构：每行含曲名(music id 链接)、分类、歌手。返回 `(music_id, song_name, singer)`。
-/// 分类不取（SQL 的 shubetu_detail_name 更精确，含角色名前缀如「レナED曲」）。
-fn parse_music_summary(html: &str) -> Result<Vec<(String, String, String)>, ToolError> {
-    let document = scraper::Html::parse_document(html);
-    let container_sel = scraper::Selector::parse("#music_summary_main")
-        .map_err(|e| ToolError::raw(format!("{e:?}")))?;
-    let tr_sel = scraper::Selector::parse("tr").unwrap();
-    let td_sel = scraper::Selector::parse("td").unwrap();
-    let a_sel = scraper::Selector::parse("a[href]").unwrap();
-
-    let mut result = Vec::new();
-    for container in document.select(&container_sel) {
-        // 跳过表头行
-        for tr in container.select(&tr_sel).skip(1) {
-            let tds: Vec<_> = tr.select(&td_sel).collect();
-            if tds.len() < 3 {
-                continue;
-            }
-            // 第1列：曲名 + music id（形如 music.php?music=8659）
-            let Some(a) = tds[0].select(&a_sel).next() else {
-                continue;
-            };
-            let href = a.value().attr("href").unwrap_or_default();
-            let music_id = href
-                .split("music=")
-                .nth(1)
-                .and_then(|s| s.split('&').next())
-                .unwrap_or_default()
-                .to_string();
-            if music_id.is_empty() {
-                continue;
-            }
-            let song_name = a.text().collect::<String>().trim().to_string();
-            // 第3列：歌手（用于与 SQL 的 shubetu=6 记录匹配）
-            let singer = tds[2].text().collect::<String>().trim().to_string();
-            result.push((music_id, song_name, singer));
-        }
-    }
-    Ok(result)
-}
-
-/// 从 music.php 详情页 HTML 解析作词/作曲/编曲/歌手
-///
-/// 批评空间音乐详情页创作者信息区为 `table#creaters_information_table`，每行固定
-/// `th:类型 td:名称`。仅在该表内遍历，按首列标签把名称写入对应字段。
-/// 每个字段值按 `<a>` 标签拆分为多个创作者（用 `<br>` 分隔的情况）。
-/// 返回 `(singer, lyricist, composer, arranger)`，每个为 Vec<String>，未找到的为空数组。
-fn parse_music_detail(html: &str) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
-    let document = scraper::Html::parse_document(html);
-    // #creaters_information_table 为固定选择器，解析失败视为编码错误直接 panic
-    let container_sel = scraper::Selector::parse("#creaters_information_table").unwrap();
-    let th_sel = scraper::Selector::parse("tr > th:first-child").unwrap();
-
-    let mut singer: Vec<String> = Vec::new();
-    let mut lyricist: Vec<String> = Vec::new();
-    let mut composer: Vec<String> = Vec::new();
-    let mut arranger: Vec<String> = Vec::new();
-
-    // 仅在创作者信息表内遍历：th:first-child 即类型标签，其后首个 td 为名称
-    for container in document.select(&container_sel) {
-        for th in container.select(&th_sel) {
-            let Some(td) = th
-                .next_sibling_element()
-                .filter(|el| el.value().name() == "td")
-            else {
-                continue;
-            };
-            let value = extract_names_from_cell(td);
-            if value.is_empty() {
-                continue;
-            }
-            match th.text().collect::<String>().trim() {
-                "歌" => singer = value,
-                "作詞" | "作词" => lyricist = value,
-                "作曲" => composer = value,
-                "編曲" | "编曲" => arranger = value,
-                _ => {}
-            }
-        }
-    }
-
-    (singer, lyricist, composer, arranger)
-}
-
-/// 从单元格提取多个创作者名
-///
-/// 优先按 `<a>` 标签拆分（含 creater.php 链接），每个 `<a>` 的合并文本（折叠空白）为一个创作者；
-/// 无 `<a>` 时回退到按 `<br>` 拆分纯文本。空条目过滤。
-fn extract_names_from_cell(td: scraper::ElementRef) -> Vec<String> {
-    let a_sel = scraper::Selector::parse("a").unwrap();
-    let a_links: Vec<_> = td.select(&a_sel).collect();
-    if !a_links.is_empty() {
-        let names: Vec<String> = a_links
-            .iter()
-            .map(|a| {
-                a.text()
-                    .collect::<String>()
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !names.is_empty() {
-            return names;
-        }
-    }
-    // 无 a 标签：按 <br> 拆分
-    td.html()
-        .split("<br>")
-        .map(|part| {
-            scraper::Html::parse_fragment(part)
-                .root_element()
-                .text()
-                .collect::<String>()
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-/// 获取作品的音乐详情（爬 game.php 拿 music id，再并发爬 music.php 拿作词作曲）
-///
-/// 用于作品条目生成的「相关音乐」章节。分类由 SQL（shubetu=6 的 shubetu_detail_name）提供，
-/// 本命令只负责获取 music id 对应的曲名与 per-song 创作者（作词/作曲/编曲/歌手）。
-/// 前端按曲名匹配 SQL 的分类信息。最大并发 3 个请求；单个失败时跳过该曲。
-#[tauri::command]
-pub async fn query_work_music_detail(
-    app: tauri::AppHandle,
-    work_id: u64,
-) -> Result<Value, ToolError> {
-    Ok(wrap_response(|| do_query_work_music_detail(&app, work_id)).await)
-}
-
-async fn do_query_work_music_detail(
-    app: &tauri::AppHandle,
-    work_id: u64,
-) -> Result<Value, ToolError> {
-    // 1. 爬作品页 HTML，解析 #music_summary_main 拿 music id + 曲名 + 歌手
-    let game_html = fetch_page(app, &format!("game.php?game={work_id}")).await?;
-    let music_list = parse_music_summary(&game_html)?;
-
-    // 2. 并发爬取每个 music.php（最大 3 并发），解析作词作曲编曲
-    let app = app.clone();
-    let details: Vec<Option<Value>> = futures_util::stream::iter(music_list)
-        .map(|(music_id, song_name, summary_singer)| {
-            let app = app.clone();
-            let path = format!("music.php?music={music_id}");
-            async move {
-                let html = match fetch_page(&app, &path).await {
-                    Ok(h) => h,
-                    Err(e) => {
-                        log::warn!("音乐详情页获取失败 (music_id={music_id})，跳过: {e}");
-                        return None;
-                    }
-                };
-                let (detail_singer, lyricist, composer, arranger) = parse_music_detail(&html);
-                // 详情页歌手名可能更完整，回退用作品页的歌手名
-                let final_singer = if detail_singer.is_empty() {
-                    vec![summary_singer]
-                } else {
-                    detail_singer
-                };
-                Some(serde_json::json!({
-                    "musicId": music_id,
-                    "songName": song_name,
-                    "singer": final_singer,
-                    "lyricist": lyricist,
-                    "composer": composer,
-                    "arranger": arranger,
-                }))
-            }
-        })
-        .buffer_unordered(3)
-        .collect()
-        .await;
-
-    Ok(serde_json::json!(details
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()))
+    Ok(WorkDetail {
+        gamename,
+        sellday,
+        model,
+        shoukai,
+        dlsite_id,
+        dlsite_domain,
+        twitter,
+        brand,
+        transplants,
+        sequels,
+        staff,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_music_detail, parse_music_summary, parse_result_table};
-
-    /// 批评空间作品页 `#music_summary_main` 的真实 HTML 结构
-    const MUSIC_SUMMARY_HTML: &str = r#"
-<div id="music_summary_main">
-  <table>
-    <tbody>
-      <tr>
-        <th>曲名</th>
-        <th>カテゴリ</th>
-        <th>歌手</th>
-        <th>得点</th>
-        <th>データ数</th>
-      </tr>
-      <tr>
-        <td><a href="music.php?music=8659">こころに響く恋ほたる</a></td>
-        <td>OP</td>
-        <td><a href="creater.php?creater=4503">橋本みゆき</a><br /></td>
-        <td>96.5</td>
-        <td>221</td>
-      </tr>
-      <tr>
-        <td><a href="music.php?music=9553">繋がるココロ</a></td>
-        <td>ED</td>
-        <td><a href="creater.php?creater=17237">浅葉リオ</a><br /></td>
-        <td>94.7</td>
-        <td>119</td>
-      </tr>
-    </tbody>
-  </table>
-</div>"#;
-
-    /// 批评空间音乐详情页 `#creaters_information_table` 的真实 HTML 结构
-    const MUSIC_DETAIL_HTML: &str = r#"
-<table id="creaters_information_table">
-  <tbody>
-    <tr id="singers">
-      <th>歌</th>
-      <td><a href="creater.php?creater=13987">Ceui</a><br /></td>
-    </tr>
-    <tr id="lyricss">
-      <th>作詞</th>
-      <td><a href="creater.php?creater=13987">Ceui</a><br /></td>
-    </tr>
-    <tr id="compositions">
-      <th>作曲</th>
-      <td><a href="creater.php?creater=3160">小高光太郎</a><br /></td>
-    </tr>
-    <tr id="arrangement">
-      <th>編曲</th>
-      <td><a href="creater.php?creater=3160">小高光太郎</a><br /><a href="creater.php?creater=14989">スミイ酸(sumiisan)</a><br /></td>
-    </tr>
-  </tbody>
-</table>
-"#;
+    use super::parse_result_table;
 
     /// 列数与表头不一致的数据行应被过滤
     #[test]
@@ -1058,26 +870,26 @@ mod tests {
     /// 真实响应：创作者参与作品查询（多行结果，LEFT JOIN 未命中的列为空单元格）
     #[test]
     fn parse_result_table_creator_works() {
-        // createrlist/shokushu/gamelist 三表 LEFT JOIN，14 列
+        // createrlist/shokushu/gamelist 三表 LEFT JOIN，13 列
         let html = r#"<div id="query_result_main"><table>
-<tbody><tr><th>name</th><th>furigana</th><th>url</th><th>twitter_username</th><th>blog</th><th>blog_title</th><th>pixiv</th><th>shubetu</th><th>shubetu_detail</th><th>shubetu_detail_name</th><th>game_id</th><th>gamename</th><th>sellday</th><th>model</th></tr>
-<tr><td>澤田なつ</td><td>サワダナツ</td><td></td><td></td><td></td><td></td><td></td><td>5</td><td>2</td><td>槇喜屋 華澄</td><td>13870</td><td>With Ribbon</td><td>2011-02-25</td><td>PC</td></tr>
-<tr><td>澤田なつ</td><td>サワダナツ</td><td></td><td></td><td></td><td></td><td></td><td>5</td><td>1</td><td>天ヶ瀬 奈月</td><td>18941</td><td>カルマルカ＊サークル</td><td>2013-09-27</td><td>PC</td></tr>
+<tbody><tr><th>name</th><th>furigana</th><th>url</th><th>twitter_username</th><th>blog</th><th>pixiv</th><th>shubetu</th><th>shubetu_detail</th><th>shubetu_detail_name</th><th>game_id</th><th>gamename</th><th>sellday</th><th>model</th></tr>
+<tr><td>澤田なつ</td><td>サワダナツ</td><td></td><td></td><td></td><td></td><td>5</td><td>2</td><td>槇喜屋 華澄</td><td>13870</td><td>With Ribbon</td><td>2011-02-25</td><td>PC</td></tr>
+<tr><td>澤田なつ</td><td>サワダナツ</td><td></td><td></td><td></td><td></td><td>5</td><td>1</td><td>天ヶ瀬 奈月</td><td>18941</td><td>カルマルカ＊サークル</td><td>2013-09-27</td><td>PC</td></tr>
 </tbody></table>
 </div>"#;
         let (headers, rows) = parse_result_table(html).unwrap();
-        assert_eq!(headers.len(), 14);
+        assert_eq!(headers.len(), 13);
         // AS 别名保留在表头中
-        assert_eq!(headers[10], "game_id");
+        assert_eq!(headers[9], "game_id");
         assert_eq!(rows.len(), 2);
         // NULL 单元格渲染为空 td，解析结果为空字符串
         let row = &rows[0];
         assert_eq!(row[0], "澤田なつ");
         assert_eq!(row[2], "");
-        assert_eq!(row[9], "槇喜屋 華澄");
-        assert_eq!(row[11], "With Ribbon");
-        assert_eq!(row[12], "2011-02-25");
-        assert_eq!(row[13], "PC");
+        assert_eq!(row[8], "槇喜屋 華澄");
+        assert_eq!(row[10], "With Ribbon");
+        assert_eq!(row[11], "2011-02-25");
+        assert_eq!(row[12], "PC");
     }
 
     /// 真实响应：作品名搜索（普通多行结果）
@@ -1151,70 +963,5 @@ LINE 1: EXPLAIN SELECT FROM WHERE;
             err.detail,
             "SQLの実行コストが150000を超えています。実行するとサーバーに負荷がかかかるので、実行しませんでした。"
         );
-    }
-
-    /// 基于真实页面 HTML：解析曲名列表、music id 与歌手，跳过表头
-    #[test]
-    fn parse_music_summary_real_html() {
-        let result = parse_music_summary(MUSIC_SUMMARY_HTML).unwrap();
-        assert_eq!(
-            result,
-            vec![
-                (
-                    "8659".to_string(),
-                    "こころに響く恋ほたる".to_string(),
-                    "橋本みゆき".to_string(),
-                ),
-                (
-                    "9553".to_string(),
-                    "繋がるココロ".to_string(),
-                    "浅葉リオ".to_string(),
-                ),
-            ]
-        );
-    }
-
-    /// music id 取 `music=` 后且 `&` 之前的部分；首列无音乐链接的行跳过
-    #[test]
-    fn parse_music_summary_skips_invalid_rows() {
-        let html = r#"
-<div id="music_summary_main"><table>
-<tr><th>曲名</th><th>カテゴリ</th><th>歌手</th></tr>
-<tr><td><a href="music.php?music=123&sort=1">曲A</a></td><td>OP</td><td>歌手A</td></tr>
-<tr><td>无链接的行</td><td>ED</td><td>歌手B</td></tr>
-<tr><td><a href="creater.php?creater=1">非音乐链接</a></td><td>挿入歌</td><td>歌手C</td></tr>
-</table></div>"#;
-        let result = parse_music_summary(html).unwrap();
-        assert_eq!(
-            result,
-            vec![("123".to_string(), "曲A".to_string(), "歌手A".to_string(),)]
-        );
-    }
-
-    /// 基于真实页面 HTML：按 th 标签分类创作者，多 `<a>` 拆分为多个名字
-    #[test]
-    fn parse_music_detail_real_html() {
-        let (singer, lyricist, composer, arranger) = parse_music_detail(MUSIC_DETAIL_HTML);
-        assert_eq!(singer, vec!["Ceui"]);
-        assert_eq!(lyricist, vec!["Ceui"]);
-        assert_eq!(composer, vec!["小高光太郎"]);
-        assert_eq!(arranger, vec!["小高光太郎", "スミイ酸(sumiisan)"]);
-    }
-
-    /// 单元格无 `<a>` 标签时按 `<br>` 拆分纯文本；简体标签等价；未知标签忽略
-    #[test]
-    fn parse_music_detail_plain_text_cell() {
-        let html = r#"
-<table id="creaters_information_table">
-<tr><th>歌</th><td>歌手A<br>歌手B</td></tr>
-<tr><th>作词</th><td>词曲家</td></tr>
-<tr><th>编曲</th><td>编曲家1<br><br>编曲家2</td></tr>
-<tr><th>ジャンル</th><td>应被忽略</td></tr>
-</table>"#;
-        let (singer, lyricist, composer, arranger) = parse_music_detail(html);
-        assert_eq!(singer, vec!["歌手A", "歌手B"]);
-        assert_eq!(lyricist, vec!["词曲家"]);
-        assert!(composer.is_empty());
-        assert_eq!(arranger, vec!["编曲家1", "编曲家2"]);
     }
 }

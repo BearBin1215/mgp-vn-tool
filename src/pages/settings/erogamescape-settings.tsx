@@ -36,17 +36,14 @@ export default function ErogamescapeSettings() {
   const { t } = useTranslation();
   const erogamescapeUrl = useSettingsStore((s) => s.erogamescapeUrl);
   const setErogamescapeHost = useSettingsStore((s) => s.setErogamescapeHost);
-  const erogamescapeUsername = useSettingsStore((s) => s.erogamescapeUsername);
-  const setErogamescapeUsername = useSettingsStore((s) => s.setErogamescapeUsername);
-  const erogamescapePassword = useSettingsStore((s) => s.erogamescapePassword);
-  const setErogamescapePassword = useSettingsStore((s) => s.setErogamescapePassword);
+  const credentials = useSettingsStore((s) => s.erogamescapeCredentials);
+  const hasCredentials = Boolean(credentials.username && credentials.password);
+  const setErogamescapeCredentials = useSettingsStore((s) => s.setErogamescapeCredentials);
   const erogamescapeTimeout = useSettingsStore((s) => s.erogamescapeTimeout);
   const setErogamescapeTimeout = useSettingsStore((s) => s.setErogamescapeTimeout);
 
-  // 镜像站登录凭证弹窗控制
-  const [authDialogOpen, setAuthDialogOpen] = useState(false);
-  const [usernameDraft, setUsernameDraft] = useState(erogamescapeUsername);
-  const [passwordDraft, setPasswordDraft] = useState(erogamescapePassword);
+  const [draft, setDraft] = useState<typeof credentials | null>(null);
+  const [savingCredentials, setSavingCredentials] = useState(false);
 
   const [checkResults, setCheckResults] = useState<Record<string, 'success' | 'fail'>>({});
   const [checking, setChecking] = useState(false);
@@ -56,12 +53,14 @@ export default function ErogamescapeSettings() {
   /** 地址选项，标签随界面语言翻译 */
   const translatedUrlOptions = urlOptions.map((option) => ({ ...option, label: t(option.label) }));
 
-  /** 检测批评空间连通性 */
+  /** 打开凭证编辑弹窗，载入当前账号和密码。 */
+  const openCredentials = () => setDraft(credentials);
+
   const testConnectivity = async () => {
     // 镜像站需要携带用户名密码
-    if (erogamescapeUrl === 'https://ero.plumz.me' && (!erogamescapeUsername || !erogamescapePassword)) {
+    if (erogamescapeUrl === 'https://ero.plumz.me' && !hasCredentials) {
       message.warning(t('请先设置镜像站登录凭证'));
-      setAuthDialogOpen(true);
+      openCredentials();
       return;
     }
     setChecking(true);
@@ -78,6 +77,24 @@ export default function ErogamescapeSettings() {
       message.error(t('连接失败'));
     } finally {
       setChecking(false);
+    }
+  };
+
+  const saveCredentials = async () => {
+    if (!draft) { return; }
+    setSavingCredentials(true);
+    try {
+      await setErogamescapeCredentials(draft);
+      setCheckResults((prev) => {
+        const results = { ...prev };
+        delete results['https://ero.plumz.me'];
+        return results;
+      });
+      setDraft(null);
+    } catch (error) {
+      message.error(t('保存镜像站凭证失败（{{detail}}）', { detail: formatError(error) }));
+    } finally {
+      setSavingCredentials(false);
     }
   };
 
@@ -117,6 +134,7 @@ export default function ErogamescapeSettings() {
                   icon={icon}
                   onClick={testConnectivity}
                   loading={checking}
+                  disabled={savingCredentials}
                 />
               </Tooltip>
             </div>
@@ -139,15 +157,12 @@ export default function ErogamescapeSettings() {
           {erogamescapeUrl === 'https://ero.plumz.me' && (
             <SettingItem label={t('镜像站登录凭证')} description={t('见视研会QQ群公告')}>
               <Space>
-                <Typography.Text type='secondary'>{erogamescapeUsername && erogamescapePassword ? t('已设置') : t('未设置')}</Typography.Text>
+                <Typography.Text type='secondary'>{hasCredentials ? t('已设置') : t('未设置')}</Typography.Text>
                 <Button
-                  onClick={() => {
-                    setUsernameDraft(erogamescapeUsername);
-                    setPasswordDraft(erogamescapePassword);
-                    setAuthDialogOpen(true);
-                  }}
+                  disabled={checking}
+                  onClick={openCredentials}
                 >
-                  {erogamescapeUsername && erogamescapePassword ? t('修改') : t('设置')}
+                  {hasCredentials ? t('修改') : t('设置')}
                 </Button>
               </Space>
             </SettingItem>
@@ -157,13 +172,14 @@ export default function ErogamescapeSettings() {
 
       <Modal
         title={t('批评空间镜像站登录凭证')}
-        open={authDialogOpen}
-        onOk={() => {
-          setErogamescapeUsername(usernameDraft);
-          setErogamescapePassword(passwordDraft);
-          setAuthDialogOpen(false);
-        }}
-        onCancel={() => setAuthDialogOpen(false)}
+        open={draft !== null}
+        onOk={saveCredentials}
+        onCancel={() => setDraft(null)}
+        confirmLoading={savingCredentials}
+        cancelButtonProps={{ disabled: savingCredentials }}
+        closable={!savingCredentials}
+        keyboard={!savingCredentials}
+        mask={{ closable: false }}
         okText={t('保存')}
         cancelText={t('取消')}
       >
@@ -172,16 +188,18 @@ export default function ErogamescapeSettings() {
             <div className='mb-1'>{t('账号')}</div>
             <Input
               placeholder={t('请输入账号')}
-              value={usernameDraft}
-              onChange={(e) => setUsernameDraft(e.target.value)}
+              value={draft?.username ?? ''}
+              disabled={savingCredentials}
+              onChange={(e) => setDraft(draft && { ...draft, username: e.target.value })}
             />
           </div>
           <div>
             <div className='mb-1'>{t('密码')}</div>
             <Input
               placeholder={t('请输入密码')}
-              value={passwordDraft}
-              onChange={(e) => setPasswordDraft(e.target.value)}
+              value={draft?.password ?? ''}
+              disabled={savingCredentials}
+              onChange={(e) => setDraft(draft && { ...draft, password: e.target.value })}
             />
           </div>
         </div>

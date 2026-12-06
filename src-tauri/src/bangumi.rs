@@ -1,11 +1,10 @@
 //! Bangumi 数据源模块（官方 v0 API）。
 //!
-//! 通过 Bangumi v0 API 抓取人物/组织信息与关联作品列表，并逐条获取作品发行日期，
-//! 返回结构化数据供前端渲染 wikitext。
+//! 通过 Bangumi v0 API 查询人物、组织和关联作品，供会社条目生成使用。
 //!
 //! - 会社信息：`GET /v0/persons/{id}`
 //! - 作品列表：`GET /v0/persons/{id}/subjects`（全量，按 type 过滤）
-//! - 作品日期：`GET /v0/subjects/{id}`（逐条顺序请求，失败跳过该条）
+//! - 作品日期：`GET /v0/subjects/{id}`（逐条查询，失败时保留作品）
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -18,30 +17,30 @@ use crate::settings;
 
 /// Bangumi 单部作品（原名、中文名、发行日期）
 #[derive(Debug, Clone, Serialize)]
-pub struct BangumiWork {
+pub(crate) struct BangumiWork {
     pub name: String,
     pub name_cn: Option<String>,
     pub date: Option<String>,
-    /// 日期获取失败时的注释
-    pub note: Option<String>,
+    #[serde(skip_serializing)]
+    pub date_lookup_failed: bool,
 }
 
-/// Bangumi 会社信息（前端渲染 wikitext 所需）
+/// Bangumi 会社信息（渲染 wikitext 所需）
 #[derive(Debug, Clone, Serialize)]
-struct BangumiCompany {
-    id: u64,
-    name: String,
-    aliases: Vec<String>,
-    official_website: Option<String>,
+pub(crate) struct BangumiCompany {
+    pub(crate) id: u64,
+    pub(crate) name: String,
+    pub(crate) aliases: Vec<String>,
+    pub(crate) official_website: Option<String>,
 }
 
 /// Bangumi 会社查询结果（会社信息 + 各分类作品列表）
-#[derive(Debug, Clone, Serialize)]
-pub struct BangumiCompanyData {
-    company: BangumiCompany,
-    anime: Vec<BangumiWork>,
-    music: Vec<BangumiWork>,
-    book: Vec<BangumiWork>,
+#[derive(Debug, Clone)]
+pub(crate) struct BangumiCompanyData {
+    pub(crate) company: BangumiCompany,
+    pub(crate) anime: Vec<BangumiWork>,
+    pub(crate) music: Vec<BangumiWork>,
+    pub(crate) book: Vec<BangumiWork>,
 }
 
 /// Bangumi v0 API 基地址
@@ -54,13 +53,12 @@ struct BangumiRequestSettings {
     retry_delay_ms: u64,
 }
 
-/// 根据 Bangumi person id 查询会社信息与各分类作品列表
-#[tauri::command]
-pub async fn query_bangumi_company(
-    app: tauri::AppHandle,
+/// 查询会社信息与各分类作品列表，供生成流程复用
+pub(crate) async fn fetch_company_data(
+    app: &tauri::AppHandle,
     bgm_person_id: u64,
 ) -> Result<BangumiCompanyData, ToolError> {
-    let settings = read_bangumi_settings(&app);
+    let settings = read_bangumi_settings(app);
     let client = crate::http::build_client(Duration::from_secs(settings.timeout_secs))?;
     let company = fetch_bangumi_company(&client, &settings, bgm_person_id)
         .await
@@ -418,7 +416,6 @@ async fn build_works_by_category(
 
     for subject in subjects {
         let url = format!("{API_BASE}/v0/subjects/{}", subject.id);
-        // name 与 name_cn 在成功/失败两分支一致，先统一计算；仅 date/note 因结果而异
         let name = subject.name.clone();
         let name_cn = subject
             .name_cn
@@ -432,15 +429,15 @@ async fn build_works_by_category(
                     name,
                     name_cn,
                     date: detail.date.filter(|s| !s.is_empty()),
-                    note: None,
+                    date_lookup_failed: false,
                 },
                 Err(e) => {
-                    log::warn!("Bangumi 条目 {} 日期获取失败，跳过: {e}", subject.id);
+                    log::warn!("Bangumi 条目 {} 日期获取失败: {e}", subject.id);
                     BangumiWork {
                         name,
                         name_cn,
                         date: None,
-                        note: Some("<!-- Bangumi 条目信息获取失败，日期缺失 -->".to_string()),
+                        date_lookup_failed: true,
                     }
                 }
             };

@@ -45,10 +45,11 @@ pnpm check      # 前端聚合检查（typecheck + lint + test）
 
 - **路由与菜单**：`src/routes.tsx` 同时驱动路由和侧边栏菜单（支持顶级和一级折叠）。新增页面时在 `src/pages/` 下创建组件、在此注册路由，并以 `Page` 组件（`src/components/page.tsx`）作为页面外壳。
 - **前后端通信**：前端通过 Tauri `invoke()` 调用 Rust 命令，各站点处理方式不同（详见 `docs/` 下对应文档）：
-  - **萌娘百科**：单次查询经后端 `moegirl_request` 转发，前端直接使用 MediaWiki JSON（类型来自 `types-mediawiki-response` 包及 `src/lib/moegirl-response.d.ts` 的萌百定制增广）；批量查询（页面信息、分类重定向、日志、源代码）由后端 `moegirl_query_*` 命令完成分批与 continue 分页
-  - **飞书**：token 获取、统计表读取/追加行/样式设置均由后端完成；App ID / App Secret 由后端直接从设置存储读取，前端调用时不传凭据
-  - **批评空间**：后端解析 HTML 返回结构化数据，前端通过 `src/api/erogamescape.ts` 的 `unwrap()` 解包响应
-- **持久化**：设置与条目数据持久化到 Tauri Store（用户配置目录下的 JSON 文件），与 Zustand 集成的标准写法见 CONTRIBUTING.md 及 `src/stores/` 现有实现。新增设置项时在 `src/stores/settings-store.ts` 定义类型、getter/setter 与持久化逻辑，并在设置页添加 UI。
+  - **萌娘百科**：会话（Cookie 容器、登录、退出、失效清理）与用户资料由后端 `moegirl_session` / `moegirl_login` / `moegirl_logout` 管理，前端通过 `moegirl-session` 事件采纳递增序号的快照；`moegirl_query_cv_index` 提供声优模板红链，其余批量查询（页面信息、分类重定向、日志、源代码）由 Rust 内部 `MoegirlQuery` 完成解析、分批与 continue 分页，前端不再传递 MediaWiki 请求
+  - **条目生成**：会社、声优与作品分别由 `generate_company` / `generate_cv` / `generate_work` 完成查询、匹配与 wikitext 渲染；声优与作品通过 Tauri `Channel` 接收阶段预览，原始表格数据只在首阶段发送一次，最终文本以 `invoke` 返回值为准
+  - **飞书**：后端读取应用凭证，负责统计表读取、追加、公式回写和样式设置。前端通过条目统计命令读取缓存、刷新、检查候选和追加。追加结果不明时可调用 `verify_article_append` 核对
+  - **批评空间**：搜索命令返回 `{ statusCode, result, response }` 包装，前端通过 `src/api/erogamescape.ts` 的 `unwrap()` 解包；条目生成命令直接返回结构化数据
+- **持久化**：设置持久化到 `settings.json`（前端写入、后端读取），与 Zustand 集成的标准写法见 CONTRIBUTING.md 及 `src/stores/` 现有实现。新增设置项时在 `src/stores/settings-store.ts` 定义类型、getter/setter 与持久化逻辑，并在设置页添加 UI。条目统计快照（`articles.json`，原子替换）与萌百用户资料（`moegirl.json`，Tauri Store）由 Rust 管理，前端经命令读取，不直接读写这两个文件。
 
 ## 萌娘百科相关
 

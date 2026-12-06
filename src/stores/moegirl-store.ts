@@ -1,59 +1,83 @@
 import { create } from 'zustand';
-import moegirl, { type UserInfo } from '@/api/moegirl';
-import { loadConfigStore } from '@/lib/config-store';
+import { listen } from '@tauri-apps/api/event';
+import {
+  fetchSession,
+  loginMoegirl,
+  logoutMoegirl,
+  MOEGIRL_SESSION_EVENT,
+  type MoegirlProfile,
+  type MoegirlSessionUpdate,
+} from '@/api/moegirl';
+import type { ToolErrorShape } from '@/utils/error';
 
-interface MoegirlStore extends UserInfo {
-  /** 登录后获取用户信息 */
-  fetchUserInfo: () => Promise<void>;
-  /** 清空用户信息 */
-  clearUserInfo: () => Promise<void>;
+interface MoegirlStore {
+  /** 已采纳快照的序号，用于丢弃迟到的旧事件 */
+  seq: number;
+  /** 当前登录用户名，未登录为空字符串 */
+  username: string;
+  /** 与当前账号匹配的用户资料，未命中时为 null */
+  profile: MoegirlProfile | null;
+  /** 会话命令或事件附带的非阻断警告（如凭据清理失败） */
+  warning: ToolErrorShape | null;
+  /**
+   * 采纳较新的会话快照
+   *
+   * 登录、资料更新、退出或失效都会发布递增序号，迟到的旧快照直接丢弃。
+   */
+  adopt: (update: MoegirlSessionUpdate) => void;
+  /** 登录并采纳新会话 */
+  login: (username: string, password: string) => Promise<void>;
+  /** 退出登录并采纳新会话 */
+  logout: () => Promise<void>;
+  /** 关闭警告提示 */
+  dismissWarning: () => void;
 }
 
-const storePromise = loadConfigStore('moegirl.json');
+/** 条目统计与设置页共用的萌百会话状态，资料由 Rust 持久化 */
+export const useMoegirlStore = create<MoegirlStore>((set, get) => ({
+  seq: 0,
+  username: '',
+  profile: null,
+  warning: null,
 
-export const useMoegirlStore = create<MoegirlStore>((set) => ({
-  groups: [],
-  rights: [],
-  displayname: null,
-  displaytag: null,
-
-  fetchUserInfo: async () => {
-    const { groups, rights, displayname, displaytag } = await moegirl.getUserRights();
-
-    const store = await storePromise;
-    await store.set('groups', groups);
-    await store.set('rights', rights);
-    await store.set('displayname', displayname);
-    await store.set('displaytag', displaytag);
-    await store.save();
-
-    set({ groups, rights, displayname, displaytag });
+  adopt: (update) => {
+    if (update.session.seq < get().seq) {
+      return;
+    }
+    set({
+      seq: update.session.seq,
+      username: update.session.username ?? '',
+      profile: update.session.profile,
+      ...(update.warning ? { warning: update.warning } : {}),
+    });
   },
 
-  clearUserInfo: async () => {
-    const store = await storePromise;
-    await store.set('groups', []);
-    await store.set('rights', []);
-    await store.set('displayname', null);
-    await store.set('displaytag', null);
-    await store.save();
-    set({ groups: [], rights: [], displayname: null, displaytag: null });
+  login: async (username, password) => {
+    get().adopt(await loginMoegirl(username, password));
   },
+
+  logout: async () => {
+    get().adopt(await logoutMoegirl());
+  },
+
+  dismissWarning: () => set({ warning: null }),
 }));
 
+/** 是否已订阅会话事件，避免重复初始化 */
+let initialized = false;
+
 /**
- * 从 Tauri store 加载 moegirl 用户数据
- * @param isLoggedIn 当前是否已登录，未登录时清空可能残留的过期数据
+ * 启动时初始化会话状态
+ *
+ * 先订阅会话事件再读取初始快照，保证启动期间的登录、资料更新等变化不会丢失。
  */
-export const initMoegirlData = async (isLoggedIn: boolean) => {
-  if (!isLoggedIn) {
-    await useMoegirlStore.getState().clearUserInfo();
+export const initMoegirlSession = async () => {
+  if (initialized) {
     return;
   }
-  const store = await storePromise;
-  const groups = (await store.get<string[]>('groups')) || [];
-  const rights = (await store.get<string[]>('rights')) || [];
-  const displayname = (await store.get<string | null>('displayname')) ?? null;
-  const displaytag = (await store.get<string | null>('displaytag')) ?? null;
-  useMoegirlStore.setState({ groups, rights, displayname, displaytag });
+  initialized = true;
+  await listen<MoegirlSessionUpdate>(MOEGIRL_SESSION_EVENT, (event) => {
+    useMoegirlStore.getState().adopt(event.payload);
+  });
+  useMoegirlStore.getState().adopt(await fetchSession());
 };

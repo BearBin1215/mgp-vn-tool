@@ -219,7 +219,7 @@ function MyComponent() {
 
 ## 持久化存储
 
-本项目使用 [Tauri Store](https://v2.tauri.app/plugin/store/) 进行本地数据持久化，存储于用户配置目录下的 JSON 文件。
+设置与萌百用户资料使用 Tauri Store。条目统计由 Rust 原子替换快照文件。三个文件都位于用户配置目录。
 
 ### 与 Zustand 集成
 
@@ -230,14 +230,9 @@ function MyComponent() {
 
 ```typescript
 import { Store } from '@tauri-apps/plugin-store';
-import { appConfigDir, join } from '@tauri-apps/api/path';
+import { invoke } from '@tauri-apps/api/core';
 
-// 获取 store 路径并创建实例
-const getStorePath = async (): Promise<string> => {
-  const configDir = await appConfigDir();
-  return await join(configDir, 'settings.json');
-};
-const storePromise = getStorePath().then((path) => Store.load(path));
+const storePromise = invoke<string>('settings_store_path').then((path) => Store.load(path));
 
 // 初始化时读取
 const initSettings = async () => {
@@ -260,13 +255,15 @@ const setValue = async (value: Type) => {
 | 文件名 | 用途 |
 |--------|------|
 | settings.json | 应用设置（颜色模式、字体、API 配置等） |
-| articles.json | 条目统计数据 |
-| moegirl.json | 萌娘百科缓存数据 |
+| articles.json | 条目统计快照与候选扫描进度（由 Rust 原子写入） |
+| moegirl.json | 萌娘百科登录用户资料缓存（由 Rust 写入） |
 
 ## 前后端通信
 
 - 批评空间 [docs/erogamescape_api.md](docs/erogamescape_api.md)。
 - 萌娘百科 API [docs/moegirl_api.md](docs/moegirl_api.md)。
+- 飞书统计表 [docs/feishu_api.md](docs/feishu_api.md)。
+- 条目统计与缓存 [docs/articles.md](docs/articles.md)。
 
 ## 提交规范
 
@@ -274,5 +271,5 @@ const setValue = async (value: Type) => {
 
 ## 其他
 
-- 考虑到语言普及程度~~以及我的技术水平~~，后端Rust主要处理一些网络请求、底层逻辑等，在数据组织等场景如果没有性能压力都应放在前端。
+- Rust 负责站点请求、数据校验、条目生成和本地缓存。前端负责输入、人工确认、界面状态和展示。
 - 除非你的母语不是中文，不论注释还是提交，请使用中文！

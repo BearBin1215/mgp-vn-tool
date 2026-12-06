@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  Alert,
   App,
   Button,
   DatePicker,
@@ -13,53 +14,48 @@ import {
 import { CloudUploadOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import { useTranslation } from 'react-i18next';
-import feishu, { type FeishuAppendRow } from '@/api/feishu';
 import MoegirlLink from '@/components/moegirl-link';
-import { useArticleStore, type UpdateCandidate } from '@/stores/article-store';
+import { useArticleStore } from '@/stores/article-store';
+import { verifyArticleAppend, type AppendRow, type AppendVerification, type UpdateCandidate } from '@/api/articles';
 import { formatError } from '@/utils/error';
 
 interface UpdateCheckModalProps {
-  /** 弹窗是否可见 */
   open: boolean;
-  /** 关闭弹窗的回调 */
   onClose: () => void;
-  /** 提交成功后的回调，用于刷新统计数据 */
-  onSubmitted: () => Promise<void>;
 }
 
-/** 候选行允许编辑的字段 */
-type RowPatch = Partial<Pick<UpdateCandidate, 'ja' | 'brand' | 'releaseDate'>>;
+type RowPatch = Partial<Pick<UpdateCandidate, 'ja' | 'brand' | 'releaseDate' | 'creationDate'>>;
 
-/** 检查更新弹窗：展示增量检测出的候选条目，完善信息后提交到飞书统计表 */
-export default function UpdateCheckModal({ open, onClose, onSubmitted }: UpdateCheckModalProps) {
+export default function UpdateCheckModal({ open, onClose }: UpdateCheckModalProps) {
   const { message } = App.useApp();
   const { t } = useTranslation();
 
-  // ─── Store 数据 ───
   const candidates = useArticleStore((s) => s.candidates);
   const checking = useArticleStore((s) => s.checking);
-  const clearCandidates = useArticleStore((s) => s.clearCandidates);
+  const append = useArticleStore((s) => s.append);
+  const pendingAppend = useArticleStore((s) => s.pendingAppend);
+  const finishAppendVerification = useArticleStore((s) => s.finishAppendVerification);
 
-  // ─── 编辑与勾选状态 ───
-  /** 行编辑覆盖层：标题 -> 字段补丁，展示行由此合并生成 */
   const [edits, setEdits] = useState<Record<string, RowPatch>>({});
-  /** 手动勾选后的键集合；null 表示未手动操作（视为全选） */
+  // 手动勾选前，默认选中无需核对的候选。
   const [selectedKeys, setSelectedKeys] = useState<string[] | null>(null);
-  const [submitting, setSubmitting] = useState(false);
+  const [operation, setOperation] = useState<'submit' | 'verify' | null>(null);
+  const [verification, setVerification] = useState<AppendVerification | null>(null);
+  const busy = operation !== null;
+  const editingDisabled = busy || pendingAppend !== null;
 
-  /** 展示行：候选数据叠加编辑补丁 */
   const rows = useMemo(
     () => candidates.map((candidate) => ({ ...candidate, ...(edits[candidate.title] ?? {}) })),
     [candidates, edits],
   );
 
-  const effectiveSelectedKeys = selectedKeys ?? candidates.map((candidate) => candidate.title);
+  const defaultSelectedKeys = useMemo(
+    () => candidates.filter((candidate) => !candidate.needsReview).map((candidate) => candidate.title),
+    [candidates],
+  );
 
-  /**
-   * 更新某一行的可编辑字段
-   * @param title 行标识（条目名）
-   * @param patch 待合并的字段
-   */
+  const effectiveSelectedKeys = selectedKeys ?? defaultSelectedKeys;
+
   const updateRow = (title: string, patch: RowPatch) => {
     setEdits((prev) => ({
       ...prev,
@@ -67,64 +63,84 @@ export default function UpdateCheckModal({ open, onClose, onSubmitted }: UpdateC
     }));
   };
 
-  /** 重置本地编辑与勾选状态（提交成功或关闭弹窗时调用） */
-  const resetLocalState = () => {
-    setEdits({});
-    setSelectedKeys(null);
-  };
-
-  /** 关闭弹窗并重置本地状态 */
   const handleClose = () => {
-    resetLocalState();
+    if (!pendingAppend) {
+      setEdits({});
+      setSelectedKeys(null);
+    }
     onClose();
   };
 
-  /** 将勾选的候选行按创建时间升序提交到统计表 */
   const handleSubmit = async () => {
+    if (pendingAppend || busy) { return; }
     const chosen = rows.filter((row) => effectiveSelectedKeys.includes(row.title));
     if (chosen.length === 0) {
       message.warning(t('请先勾选要提交的条目'));
       return;
     }
-    setSubmitting(true);
+    setOperation('submit');
     try {
-      const sorted = [...chosen].sort((a, b) => a.creationDate.localeCompare(b.creationDate));
-      const appendRows: FeishuAppendRow[] = sorted.map((row) => ({
-        original_name: row.ja.trim(),
-        title: row.title.trim(),
-        brand: row.brand.trim(),
-        release_date: row.releaseDate,
-        creation_date: row.creationDate,
+      const appendRows: AppendRow[] = chosen.map((row) => ({
+        originalName: row.ja,
+        title: row.title,
+        brand: row.brand,
+        releaseDate: row.releaseDate,
+        creationDate: row.creationDate,
       }));
-      // 凭证与已有行数均由后端自行获取
-      const appendResult = await feishu.appendRows(appendRows);
-      if (appendResult.style_warnings.length > 0) {
-        message.warning(
-          t('已追加 {{count}} 条数据，但样式设置失败，请检查线上表格。{{warning}}', {
-            count: chosen.length,
-            warning: formatError(appendResult.style_warnings[0]),
-          }),
-          8,
-        );
-      } else {
-        message.success(t('已向统计表追加 {{count}} 条数据，正在刷新本地缓存…', { count: chosen.length }));
+      const result = await append(appendRows);
+      if (result.status === 'written') {
+        if (result.warnings.length > 0) {
+          message.warning(
+            t('已追加 {{count}} 条数据，但部分后续步骤失败：{{detail}}', {
+              count: chosen.length,
+              detail: result.warnings.map(formatError).join('\n'),
+            }),
+            8,
+          );
+        } else {
+          message.success(t('已向统计表追加 {{count}} 条数据', { count: chosen.length }));
+        }
+        handleClose();
+        return;
       }
-      clearCandidates();
-      resetLocalState();
-      onClose();
-      await onSubmitted();
+      message.error(formatError(result.failure), result.status === 'unknown' ? 10 : 8);
     } catch (err) {
       message.error(formatError(err), 6);
     } finally {
-      setSubmitting(false);
+      setOperation(null);
     }
+  };
+
+  const handleVerify = async () => {
+    if (!pendingAppend || busy) { return; }
+    setOperation('verify');
+    setVerification(null);
+    try {
+      setVerification(await verifyArticleAppend(pendingAppend));
+    } catch (error) {
+      message.error(t('核对写入结果失败（{{detail}}）', { detail: formatError(error) }));
+    } finally {
+      setOperation(null);
+    }
+  };
+
+  const handleFinishVerification = () => {
+    if (!verification) { return; }
+    finishAppendVerification([...verification.matched, ...verification.conflicts]);
+    setSelectedKeys(verification.missing);
+    setVerification(null);
   };
 
   const columns: TableColumnsType<UpdateCandidate> = [
     {
       title: t('条目名'),
       dataIndex: 'title',
-      render: (_, record) => <MoegirlLink title={record.title} />,
+      render: (_, record) => (
+        <Space size={4}>
+          <MoegirlLink title={record.title} />
+          {record.needsReview && <Tag color='warning'>{t('需核对')}</Tag>}
+        </Space>
+      ),
     },
     {
       title: t('原名'),
@@ -133,6 +149,7 @@ export default function UpdateCheckModal({ open, onClose, onSubmitted }: UpdateC
       render: (_, record) => (
         <Input
           size='small'
+          disabled={editingDisabled}
           value={record.ja}
           placeholder={t('日文原名')}
           onChange={(e) => updateRow(record.title, { ja: e.target.value })}
@@ -146,6 +163,7 @@ export default function UpdateCheckModal({ open, onClose, onSubmitted }: UpdateC
       render: (_, record) => (
         <Input
           size='small'
+          disabled={editingDisabled}
           value={record.brand}
           onChange={(e) => updateRow(record.title, { brand: e.target.value })}
         />
@@ -158,6 +176,7 @@ export default function UpdateCheckModal({ open, onClose, onSubmitted }: UpdateC
       render: (_, record) => (
         <DatePicker
           size='small'
+          disabled={editingDisabled}
           className='w-full!'
           allowClear
           value={dayjs(record.releaseDate, 'YYYY-MM-DD', true).isValid()
@@ -171,7 +190,19 @@ export default function UpdateCheckModal({ open, onClose, onSubmitted }: UpdateC
     {
       title: t('创建时间'),
       dataIndex: 'creationDate',
-      width: 100,
+      width: 130,
+      render: (_, record) => (
+        <DatePicker
+          size='small'
+          disabled={editingDisabled}
+          className='w-full!'
+          allowClear={false}
+          value={dayjs(record.creationDate, 'YYYY-MM-DD', true).isValid()
+            ? dayjs(record.creationDate)
+            : null}
+          onChange={(_date, dateString) => updateRow(record.title, { creationDate: String(dateString) })}
+        />
+      ),
     },
     {
       title: t('分类'),
@@ -190,22 +221,63 @@ export default function UpdateCheckModal({ open, onClose, onSubmitted }: UpdateC
       title={t('检查更新')}
       width={1000}
       mask={{ closable: false }}
-      onCancel={handleClose}
+      onCancel={busy ? undefined : handleClose}
+      closable={!busy}
+      keyboard={!busy}
       footer={
         <Space>
-          <Button disabled={submitting} onClick={handleClose}>{t('取消')}</Button>
-          <Button
-            type='primary'
-            icon={<CloudUploadOutlined />}
-            loading={submitting}
-            disabled={checking}
-            onClick={handleSubmit}
-          >
-            {t('提交所选（{{count}}）', { count: effectiveSelectedKeys.length })}
-          </Button>
+          <Button disabled={busy} onClick={handleClose}>{pendingAppend ? t('关闭') : t('取消')}</Button>
+          {pendingAppend ? (
+            <>
+              {verification && (
+                <Button disabled={busy} onClick={handleFinishVerification}>
+                  {verification.missing.length > 0 ? t('已人工核对，继续审核') : t('完成核对')}
+                </Button>
+              )}
+              <Button
+                type='primary'
+                loading={operation === 'verify'}
+                onClick={handleVerify}
+              >
+                {t('核对写入结果')}
+              </Button>
+            </>
+          ) : (
+            <Button
+              type='primary'
+              icon={<CloudUploadOutlined />}
+              loading={operation === 'submit'}
+              disabled={checking}
+              onClick={handleSubmit}
+            >
+              {t('提交所选（{{count}}）', { count: effectiveSelectedKeys.length })}
+            </Button>
+          )}
         </Space>
       }
     >
+      {pendingAppend && (
+        <Alert
+          className='mb-3'
+          type='warning'
+          showIcon
+          title={t('上次提交结果不明')}
+          description={verification ? (
+            <div>
+              {verification.matched.length > 0 && (
+                <div>{t('表中已有相同行（{{titles}}）', { titles: verification.matched.join('、') })}</div>
+              )}
+              {verification.conflicts.length > 0 && (
+                <div>{t('同名行内容不同或有多行（{{titles}}）', { titles: verification.conflicts.join('、') })}</div>
+              )}
+              {verification.missing.length > 0 && (
+                <div>{t('暂未查到（{{titles}}）', { titles: verification.missing.join('、') })}</div>
+              )}
+              <div>{t('请在飞书确认缺失条目后再提交。已有同名行的条目请在飞书处理。')}</div>
+            </div>
+          ) : t('核对将读取飞书统计表。关闭弹窗后，可从检查更新重新打开本次审核。')}
+        />
+      )}
       <Table
         columns={columns}
         dataSource={rows}
@@ -217,6 +289,7 @@ export default function UpdateCheckModal({ open, onClose, onSubmitted }: UpdateC
         locale={{ emptyText: checking ? t('正在检测新条目…') : t('没有检测到新条目') }}
         rowSelection={{
           selectedRowKeys: effectiveSelectedKeys,
+          getCheckboxProps: () => ({ disabled: editingDisabled }),
           onChange: (keys) => setSelectedKeys(keys.map(String)),
         }}
       />

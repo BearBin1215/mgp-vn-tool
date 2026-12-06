@@ -117,9 +117,6 @@ importers:
       tsx:
         specifier: ^4.23.15
         version: 4.23.15
-      types-mediawiki-response:
-        specifier: ^1.4.0
-        version: 1.4.0
       typescript:
         specifier: ~6.0.3
         version: 6.0.3
@@ -2184,10 +2181,6 @@ packages:
   type-check@0.4.0:
     resolution: {integrity: sha512-XleUoc9uwGXqjWwXaUTZAmzMcFZ5858QA2vvx1Ur5xIcixXIP+8LnFDgRplU30us6teqdlskFfu+ae4K79Ooew==}
     engines: {node: '>= 0.8.0'}
-
-  types-mediawiki-response@1.4.0:
-    resolution: {integrity: sha512-Fsnqga/AqqwcqsnQLmk9qbzkoXuaS/mkRGlfW7jc/48rBYxfhqS6BSN1cRcV5oJ9XTfxCXZBLiFkACbwhEqXhQ==}
-    engines: {node: '>=20'}
 
   typescript-eslint@8.74.0:
     resolution: {integrity: sha512-OsWQlsedt1ZpZXfZZMNK3m4SoQONFFcy4h/uRznsCeRfVuEic3gh4KGUs2pJJ5o0Jj0Jr7keUHQGN1Ns9aDw7Q==}
@@ -4400,8 +4393,6 @@ snapshots:
   type-check@0.4.0:
     dependencies:
       prelude-ls: 1.2.1
-
-  types-mediawiki-response@1.4.0: {}
 
   typescript-eslint@8.74.0(eslint@10.16.0(jiti@2.7.0))(typescript@6.0.3):
     dependencies:

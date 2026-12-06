@@ -22,10 +22,8 @@
 | Store Key | 类型 | 默认值（前端 / 后端） | 取值范围 | 说明 |
 |-----------|------|--------|---------|------|
 | `bangumiTimeout` | number | `30` / `30` | 1-120 | 请求超时时长（秒） |
-| `bangumiRetries` | number | `1` / `2` | 0-10 | 请求失败重试次数 |
+| `bangumiRetries` | number | `2` / `2` | 0-10 | 请求失败重试次数 |
 | `bangumiRetryDelay` | number | `1000` / `1000` | 100-30000 | 请求失败重试间隔（毫秒） |
-
-> 注意：`bangumiRetries` 前端默认值为 1（[settings-store.ts:289](file:///d:/Repositories/mgp-vn-tool/src/stores/settings-store.ts#L289)），后端默认值为 2（[bangumi.rs:127](file:///d:/Repositories/mgp-vn-tool/src-tauri/src/bangumi.rs#L127)）。后端读取时会 clamp 到 0-10 范围。
 
 ## 请求规范
 
