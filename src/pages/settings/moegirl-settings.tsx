@@ -1,11 +1,10 @@
 import { useState } from 'react';
-import { Alert, Card, Button, Typography, Space, Select, Popover, Input, InputNumber } from 'antd';
+import { Card, Button, Typography, Space, Select, Popover, Input, InputNumber } from 'antd';
 import { InfoCircleOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { useSettingsStore } from '@/stores/settings-store';
 import { useMoegirlStore } from '@/stores/moegirl-store';
 import { groupLabels } from '@/lib/moegirl-dict';
-import { formatError } from '@/utils/error';
 import type { MoegirlHost } from '@/lib/types';
 import MoegirlLoginDialog from './moegirl-login-dialog';
 import SettingItem from './setting-item';
@@ -28,8 +27,6 @@ export default function MoegirlSettings() {
   // 登录态与资料统一来自会话 store，资料由 Rust 缓存并随快照下发
   const moegirlUsername = useMoegirlStore((s) => s.username);
   const profile = useMoegirlStore((s) => s.profile);
-  const warning = useMoegirlStore((s) => s.warning);
-  const dismissWarning = useMoegirlStore((s) => s.dismissWarning);
   const logout = useMoegirlStore((s) => s.logout);
 
   const [loginDialogOpen, setLoginDialogOpen] = useState(false);
@@ -74,15 +71,6 @@ export default function MoegirlSettings() {
               <Button type='primary' onClick={() => setLoginDialogOpen(true)}>{t('登录')}</Button>
             )}
           </SettingItem>
-          {warning && (
-            <Alert
-              type='warning'
-              showIcon
-              closable
-              title={formatError(warning)}
-              onClose={dismissWarning}
-            />
-          )}
           <SettingItem label={t('请求地址')} description={t('请求萌娘百科 API 的域名')}>
             <Select
               className='w-60!'

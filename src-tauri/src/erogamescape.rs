@@ -15,6 +15,54 @@ use crate::settings;
 /// 批评空间用该日期表示发售日待定。
 pub(crate) const PENDING_SELL_DATE: &str = "2050-01-01";
 
+/// 批评空间命令的统一响应。
+#[derive(Serialize)]
+#[serde(
+    tag = "result",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum ErogamescapeResponse<T> {
+    Success {
+        status_code: String,
+        response: T,
+    },
+    Fail {
+        status_code: String,
+        response: ErogamescapeFailure,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum ErogamescapeFailure {
+    Error(ToolError),
+    Message(String),
+}
+
+impl<T> ErogamescapeResponse<T> {
+    fn success(status_code: impl Into<String>, data: T) -> Self {
+        Self::Success {
+            status_code: status_code.into(),
+            response: data,
+        }
+    }
+
+    fn failure(status_code: impl Into<String>, error: ToolError) -> Self {
+        Self::Fail {
+            status_code: status_code.into(),
+            response: ErogamescapeFailure::Error(error),
+        }
+    }
+
+    fn failure_message(status_code: impl Into<String>, message: String) -> Self {
+        Self::Fail {
+            status_code: status_code.into(),
+            response: ErogamescapeFailure::Message(message),
+        }
+    }
+}
+
 /// 批评空间连接配置
 struct ErogamescapeSettings {
     /// 批评空间地址（原站或镜像站）
@@ -193,32 +241,25 @@ fn build_col_idx(columns: &[String]) -> HashMap<String, usize> {
 /// 将结果包装为统一的 `{ statusCode, result, response }` JSON
 ///
 /// HTTP 状态类错误（`ero_http_status`）从参数中提取状态码作为 statusCode，其余记为 0。
-async fn wrap_response<F, Fut>(f: F) -> Value
+async fn wrap_response<T, F, Fut>(f: F) -> ErogamescapeResponse<T>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<Value, ToolError>>,
+    Fut: std::future::Future<Output = Result<T, ToolError>>,
 {
     match f().await {
-        Ok(data) => serde_json::json!({
-            "statusCode": "200",
-            "result": "success",
-            "response": data,
-        }),
+        Ok(data) => ErogamescapeResponse::success("200", data),
         Err(e) => {
             let status_code = if e.code == "ero_http_status" {
                 e.params
                     .get("status")
                     .and_then(|v| v.as_str())
                     .unwrap_or("0")
+                    .to_string()
             } else {
-                "0"
+                "0".to_string()
             };
             log::error!("批评空间查询失败: {e}");
-            serde_json::json!({
-                "statusCode": status_code,
-                "result": "fail",
-                "response": e,
-            })
+            ErogamescapeResponse::failure(status_code, e)
         }
     }
 }
@@ -246,7 +287,9 @@ fn escape_sql_like(keyword: &str) -> String {
 
 /// 检测批评空间连通性
 #[tauri::command]
-pub async fn check_connectivity(app: tauri::AppHandle) -> Result<Value, ToolError> {
+pub async fn check_connectivity(
+    app: tauri::AppHandle,
+) -> Result<ErogamescapeResponse<String>, ToolError> {
     let settings = read_settings(&app)?;
 
     let client = settings.client()?;
@@ -271,11 +314,7 @@ pub async fn check_connectivity(app: tauri::AppHandle) -> Result<Value, ToolErro
                 ToolError::raw(e.to_string())
             };
             log::error!("批评空间连通性检测失败\n  URL: {sql_url}\n  错误: {err}");
-            return Ok(serde_json::json!({
-                "statusCode": "0",
-                "result": "fail",
-                "response": err,
-            }));
+            return Ok(ErogamescapeResponse::failure("0", err));
         }
     };
 
@@ -293,11 +332,14 @@ pub async fn check_connectivity(app: tauri::AppHandle) -> Result<Value, ToolErro
         text
     };
 
-    Ok(serde_json::json!({
-        "statusCode": code.to_string(),
-        "result": if status.is_success() { "success" } else { "fail" },
-        "response": response,
-    }))
+    if status.is_success() {
+        Ok(ErogamescapeResponse::success(code.to_string(), response))
+    } else {
+        Ok(ErogamescapeResponse::failure_message(
+            code.to_string(),
+            response,
+        ))
+    }
 }
 
 /// 批评空间创作者参与单部作品的记录（出演/音乐）
@@ -560,12 +602,27 @@ async fn query_game_connections(
 /// 按名称搜索创作者，返回匹配的 id 和 name 列表
 ///
 /// 使用 LIKE 进行模糊匹配，最多返回 10 条结果
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CreatorSearchResult {
+    id: String,
+    name: String,
+    voice_count: Option<String>,
+    music_count: Option<String>,
+}
+
 #[tauri::command]
-pub async fn search_creators(app: tauri::AppHandle, keyword: String) -> Result<Value, ToolError> {
+pub async fn search_creators(
+    app: tauri::AppHandle,
+    keyword: String,
+) -> Result<ErogamescapeResponse<Vec<CreatorSearchResult>>, ToolError> {
     Ok(wrap_response(|| do_search_creators(&app, &keyword)).await)
 }
 
-async fn do_search_creators(app: &tauri::AppHandle, keyword: &str) -> Result<Value, ToolError> {
+async fn do_search_creators(
+    app: &tauri::AppHandle,
+    keyword: &str,
+) -> Result<Vec<CreatorSearchResult>, ToolError> {
     // 转义单引号（关键词由用户输入）
     let safe_keyword = escape_sql_like(keyword);
     // 同时统计出演和音乐记录。声优搜索只返回有出演记录的创作者。
@@ -587,35 +644,62 @@ async fn do_search_creators(app: &tauri::AppHandle, keyword: &str) -> Result<Val
 
     let col_idx = build_col_idx(&columns);
 
-    let results: Vec<Value> = rows
+    let results: Vec<CreatorSearchResult> = rows
         .iter()
         .filter_map(|row| {
-            let id = col_idx.get("id").and_then(|&i| row.get(i))?;
-            let name = col_idx.get("name").and_then(|&i| row.get(i))?;
-            let voice_count = col_idx.get("voice_count").and_then(|&i| row.get(i));
-            let music_count = col_idx.get("music_count").and_then(|&i| row.get(i));
-            Some(serde_json::json!({
-                "id": id,
-                "name": name,
-                "voiceCount": voice_count,
-                "musicCount": music_count,
-            }))
+            Some(CreatorSearchResult {
+                id: col_idx.get("id").and_then(|&i| row.get(i))?.clone(),
+                name: col_idx.get("name").and_then(|&i| row.get(i))?.clone(),
+                voice_count: col_idx
+                    .get("voice_count")
+                    .and_then(|&i| row.get(i))
+                    .cloned(),
+                music_count: col_idx
+                    .get("music_count")
+                    .and_then(|&i| row.get(i))
+                    .cloned(),
+            })
         })
         .collect();
 
-    Ok(serde_json::json!(results))
+    Ok(results)
 }
 
 /// 按名称搜索作品（游戏），返回匹配的 id、游戏名、发售日、制作组织名列表
 ///
 /// gamelist.brandname 是 brandlist.id 的外键，需 JOIN brandlist 取制作组织名称。
 /// 使用 LIKE 对 gamename 进行模糊匹配，最多返回 10 条结果
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GameSearchResult {
+    id: String,
+    gamename: String,
+    sellday: String,
+    brandname: Option<String>,
+    default_title: String,
+    date_status: GameDateStatus,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum GameDateStatus {
+    Known,
+    Pending,
+    Unknown,
+}
+
 #[tauri::command]
-pub async fn search_games(app: tauri::AppHandle, keyword: String) -> Result<Value, ToolError> {
+pub async fn search_games(
+    app: tauri::AppHandle,
+    keyword: String,
+) -> Result<ErogamescapeResponse<Vec<GameSearchResult>>, ToolError> {
     Ok(wrap_response(|| do_search_games(&app, &keyword)).await)
 }
 
-async fn do_search_games(app: &tauri::AppHandle, keyword: &str) -> Result<Value, ToolError> {
+async fn do_search_games(
+    app: &tauri::AppHandle,
+    keyword: &str,
+) -> Result<Vec<GameSearchResult>, ToolError> {
     // 转义单引号（关键词由用户输入）
     let safe_keyword = escape_sql_like(keyword);
     let sql = format!(
@@ -632,7 +716,7 @@ async fn do_search_games(app: &tauri::AppHandle, keyword: &str) -> Result<Value,
 
     let col_idx = build_col_idx(&columns);
 
-    let results: Vec<Value> = rows
+    let results: Vec<GameSearchResult> = rows
         .iter()
         .filter_map(|row| {
             let id = col_idx.get("id").and_then(|&i| row.get(i))?;
@@ -642,27 +726,27 @@ async fn do_search_games(app: &tauri::AppHandle, keyword: &str) -> Result<Value,
                 .and_then(|&i| row.get(i))
                 .cloned()
                 .unwrap_or_default();
-            let brand = col_idx.get("brand").and_then(|&i| row.get(i));
+            let brandname = col_idx.get("brand").and_then(|&i| row.get(i)).cloned();
             // 将批评空间的待定日期转换为独立状态，保留原日期供排序。
             let date_status = if sellday == PENDING_SELL_DATE {
-                "pending"
+                GameDateStatus::Pending
             } else if sellday.is_empty() {
-                "unknown"
+                GameDateStatus::Unknown
             } else {
-                "known"
+                GameDateStatus::Known
             };
-            Some(serde_json::json!({
-                "id": id,
-                "gamename": gamename,
-                "sellday": sellday,
-                "brandname": brand,
-                "defaultTitle": crate::text::normalize_title_punctuation(gamename),
-                "dateStatus": date_status,
-            }))
+            Some(GameSearchResult {
+                id: id.clone(),
+                gamename: gamename.clone(),
+                sellday,
+                brandname,
+                default_title: crate::text::normalize_title_punctuation(gamename),
+                date_status,
+            })
         })
         .collect();
 
-    Ok(serde_json::json!(results))
+    Ok(results)
 }
 
 /// 根据作品 ID 查询作品详情，用于作品条目生成
@@ -851,7 +935,69 @@ pub(crate) async fn do_query_work_detail(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_result_table;
+    use super::{
+        parse_result_table, CreatorSearchResult, ErogamescapeResponse, GameDateStatus,
+        GameSearchResult,
+    };
+    use crate::error::ToolError;
+
+    /// 验证结构化结果保留既有 camelCase IPC 字段及明确的值类型。
+    #[test]
+    fn serializes_typed_search_response() {
+        let creators = ErogamescapeResponse::success(
+            "200",
+            vec![CreatorSearchResult {
+                id: "123".into(),
+                name: "创作者".into(),
+                voice_count: Some("4".into()),
+                music_count: None,
+            }],
+        );
+        assert_eq!(
+            serde_json::to_value(creators).unwrap(),
+            serde_json::json!({
+                "statusCode": "200",
+                "result": "success",
+                "response": [{
+                    "id": "123",
+                    "name": "创作者",
+                    "voiceCount": "4",
+                    "musicCount": null
+                }]
+            })
+        );
+
+        let games = ErogamescapeResponse::success(
+            "200",
+            vec![GameSearchResult {
+                id: "456".into(),
+                gamename: "作品".into(),
+                sellday: String::new(),
+                brandname: None,
+                default_title: "作品".into(),
+                date_status: GameDateStatus::Unknown,
+            }],
+        );
+        let value = serde_json::to_value(games).unwrap();
+        assert_eq!(value["response"][0]["brandname"], serde_json::Value::Null);
+        assert_eq!(value["response"][0]["defaultTitle"], "作品");
+        assert_eq!(value["response"][0]["dateStatus"], "unknown");
+
+        let failure = ErogamescapeResponse::<Vec<CreatorSearchResult>>::failure(
+            "0",
+            ToolError::raw("查询失败"),
+        );
+        let failure = serde_json::to_value(failure).unwrap();
+        assert_eq!(failure["result"], "fail");
+        assert_eq!(failure["statusCode"], "0");
+        assert_eq!(failure["response"]["detail"], "查询失败");
+
+        let connectivity_failure =
+            ErogamescapeResponse::<String>::failure_message("502", "网关错误".into());
+        let connectivity_failure = serde_json::to_value(connectivity_failure).unwrap();
+        assert_eq!(connectivity_failure["result"], "fail");
+        assert_eq!(connectivity_failure["response"], "网关错误");
+    }
 
     /// 列数与表头不一致的数据行应被过滤
     #[test]

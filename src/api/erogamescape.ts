@@ -8,6 +8,10 @@ export interface ErogamescapeResponse<T> {
   response: T | ToolErrorShape;
 }
 
+/** 批评空间连通性检测 */
+export const checkConnectivity = (): Promise<ErogamescapeResponse<string>> =>
+  invoke<ErogamescapeResponse<string>>('check_connectivity');
+
 /** 处理后端批评空间响应；结构化错误原样抛出，由 formatError 按当前界面语言展示 */
 export function unwrap<T>(res: ErogamescapeResponse<T>): T {
   if (res.result === 'fail') {
@@ -28,9 +32,9 @@ export interface CreatorSearchResult {
   id: string;
   name: string;
   /** 出演作品数量 */
-  voiceCount: number;
+  voiceCount: string | null;
   /** 音乐作品数量 */
-  musicCount: number;
+  musicCount: string | null;
 }
 
 /** 批评空间作品（游戏）搜索结果 */
@@ -42,7 +46,7 @@ export interface GameSearchResult {
   /** 发售日期（gamelist.sellday） */
   sellday: string;
   /** 制作组织名（brandlist.brandname） */
-  brandname: string;
+  brandname: string | null;
   /** 默认条目名（半角 !? 已转全角） */
   defaultTitle: string;
   /** 日期状态：known / pending（待定）/ unknown（未知） */

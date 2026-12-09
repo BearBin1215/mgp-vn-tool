@@ -14,6 +14,8 @@ use crate::{error::ToolError, settings};
 const PROFILE_STORE_FILE: &str = "moegirl.json";
 /// 资料缓存记录键：账号标识与资料保存在同一条记录
 const PROFILE_KEY: &str = "profile";
+/// 旧版直接写在 Store 根级的资料键。
+const LEGACY_PROFILE_KEYS: &[&str] = &["groups", "rights", "displayname", "displaytag"];
 
 /// 设置页展示的账号资料。
 #[derive(Clone, Serialize, Deserialize)]
@@ -103,6 +105,9 @@ fn write_cached_profile(app: &tauri::AppHandle, profile: &CachedProfile) -> Resu
     let value = serde_json::to_value(profile)
         .map_err(|e| ToolError::raw(format!("萌百资料序列化失败: {e}")))?;
     store.set(PROFILE_KEY, value);
+    for key in LEGACY_PROFILE_KEYS {
+        store.delete(key);
+    }
     store
         .save()
         .map_err(|e| ToolError::raw(format!("无法保存萌百资料缓存: {e}")))
@@ -259,5 +264,5 @@ async fn commit_profile(app: &tauri::AppHandle, session: &Arc<Session>, profile:
     if let Err(e) = write_cached_profile(app, &profile) {
         log::warn!("写入萌百资料缓存失败: {e}");
     }
-    publish_session(app, None);
+    publish_session(app, None, false);
 }

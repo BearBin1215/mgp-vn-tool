@@ -28,6 +28,8 @@ export interface MoegirlSessionUpdate {
   session: MoegirlSession;
   /** 非阻断警告（如凭据清理失败），展示时经 formatError 翻译 */
   warning?: ToolErrorShape;
+  /** 服务端确认当前账号的登录 Cookie 已失效 */
+  sessionExpired: boolean;
 }
 
 /** 会话事件名，须与 Rust `SESSION_EVENT` 保持一致 */

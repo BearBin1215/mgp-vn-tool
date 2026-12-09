@@ -13,11 +13,11 @@ import {
   type ButtonProps,
 } from 'antd';
 import { CheckCircleOutlined, CloseCircleOutlined, ApiOutlined } from '@ant-design/icons';
-import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 import { EROGAMESCAPE_URLS, type ErogamescapeUrl } from '@/lib/types';
 import { useSettingsStore } from '@/stores/settings-store';
-import { formatError, type ToolErrorShape } from '@/utils/error';
+import { checkConnectivity } from '@/api/erogamescape';
+import { formatError } from '@/utils/error';
 import SettingItem from './setting-item';
 
 /** 各批评空间地址的显示标签，键与 ErogamescapeUrl 联合类型对齐，新增地址时编译器会提示补全；值为 i18n key，未收录时回退简体原文 */
@@ -65,7 +65,7 @@ export default function ErogamescapeSettings() {
     }
     setChecking(true);
     try {
-      const res = await invoke<{ statusCode: string; result: string; response: string | ToolErrorShape }>('check_connectivity');
+      const res = await checkConnectivity();
       setCheckResults((prev) => ({ ...prev, [erogamescapeUrl]: res.result === 'success' ? 'success' : 'fail' }));
       if (res.result === 'success') {
         message.success(t('连通正常'));

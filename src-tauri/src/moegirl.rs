@@ -50,6 +50,8 @@ pub struct MoegirlSessionUpdate {
     pub session: MoegirlSession,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<ToolError>,
+    /// 服务端确认该账号 Cookie 已失效。
+    pub session_expired: bool,
 }
 
 /// 从系统凭据存储加载 CookieStore
@@ -304,11 +306,16 @@ fn snapshot(app: &tauri::AppHandle, seq: u64) -> MoegirlSession {
 }
 
 /// 递增快照序号并发布会话事件
-fn publish_session(app: &tauri::AppHandle, warning: Option<ToolError>) -> MoegirlSessionUpdate {
+fn publish_session(
+    app: &tauri::AppHandle,
+    warning: Option<ToolError>,
+    session_expired: bool,
+) -> MoegirlSessionUpdate {
     let seq = state(app).seq.fetch_add(1, Ordering::SeqCst) + 1;
     let payload = MoegirlSessionUpdate {
         session: snapshot(app, seq),
         warning,
+        session_expired,
     };
     if let Err(e) = app.emit(SESSION_EVENT, &payload) {
         log::warn!("发布萌百会话事件失败: {e}");
@@ -321,6 +328,7 @@ fn current_snapshot(app: &tauri::AppHandle) -> MoegirlSessionUpdate {
     MoegirlSessionUpdate {
         session: snapshot(app, state(app).seq.load(Ordering::SeqCst)),
         warning: None,
+        session_expired: false,
     }
 }
 
@@ -340,7 +348,8 @@ async fn end_session(app: &tauri::AppHandle, expired_id: Option<u64>) -> Moegirl
         Arc::new(CookieStoreMutex::new(CookieStore::default())),
     ));
     *state.current.write().expect("会话锁中毒") = session;
-    publish_session(app, clear_persisted_cookies(app))
+    let cleanup_warning = clear_persisted_cookies(app);
+    publish_session(app, cleanup_warning, expired_id.is_some())
 }
 
 /// 服务端明确判定当前账号已退出登录时清理会话
@@ -448,7 +457,7 @@ pub async fn moegirl_login(
     session.set_username(confirmed);
     *state.current.write().expect("会话锁中毒") = Arc::clone(&session);
     persist_cookies(&app, &session, true);
-    let update = publish_session(&app, None);
+    let update = publish_session(&app, None, false);
     spawn_profile_refresh(&app, session);
     Ok(update)
 }

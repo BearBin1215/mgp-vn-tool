@@ -69,7 +69,7 @@ flowchart TD
 | `fetch_page` | 获取批评空间普通页面 HTML（非 SQL 接口），复用连接配置与认证 |
 | `parse_result_table` | 解析SQL返回的 HTML ，返回结构化数据 |
 | `check_status` | 检查 HTTP 状态码 |
-| `wrap_response` | 将 `Result<Value, ToolError>` 包装为 `{ statusCode, result, response }` JSON |
+| `wrap_response` | 将任意领域结果包装为 `ErogamescapeResponse<T>`，序列化为 `{ statusCode, result, response }` |
 
 ### `read_settings`
 
@@ -108,7 +108,7 @@ flowchart TD
 
 ### `wrap_response`
 
-将后端查询函数的结果统一包装为前端期望的 JSON 格式：
+将后端查询函数的结果统一包装为有类型的 `ErogamescapeResponse<T>`，并序列化为前端使用的 JSON 格式：
 ```json
 {
   "statusCode": "200",
@@ -116,7 +116,7 @@ flowchart TD
   "response": { ... }
 }
 ```
-失败时 `result` 为 `"fail"`，`response` 为错误信息字符串；`statusCode` 从错误信息前缀 `HTTP {code}` 中提取，无前缀时为 `"0"`。
+失败时 `result` 为 `"fail"`，`response` 为结构化 `ToolError`；HTTP 状态类错误从错误参数中提取 `statusCode`，其他错误的状态码为 `"0"`。连通性检测遇到非成功 HTTP 响应时会在 `response` 中返回响应文本。创作者搜索与作品搜索分别返回 `CreatorSearchResult` 和 `GameSearchResult` 列表。
 
 ## 请求方式
 

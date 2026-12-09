@@ -29,7 +29,7 @@
 
 - **登录** `moegirl_login(username, password)`：在独立容器中获取 login token 并提交 `clientlogin`。成功后切换为当前会话并写回凭据存储。登录与退出串行执行。
 - **退出** `moegirl_logout()`：与登录失效共用清理逻辑，切换到新的空容器并清空凭据存储。凭据清理失败时界面仍切换为已退出，返回值中的 `warning`（`moegirl_keyring_cleanup_failed`）提示下次启动可能读到旧凭据。
-- **快照** `moegirl_session()`：返回 `{ session, warning? }`。`session` 包含 `seq`、`username` 和 `profile`。登录、资料更新、退出或失效时递增 `seq`，前端据此丢弃旧快照。
+- **快照** `moegirl_session()`：返回 `{ session, warning?, sessionExpired }`。`session` 包含 `seq`、`username` 和 `profile`。登录、资料更新、退出或失效时递增 `seq`，前端据此丢弃旧快照。服务端确认 Cookie 失效时，会在对应事件中将 `sessionExpired` 设为 `true`，使任意页面都能提示用户重新登录；普通快照和手动退出时该值为 `false`。
 - **事件** `moegirl-session`：三个会话命令和事件使用同一种返回结构。`profile` 包含 `groups`、`rights`、`displayname` 和 `displaytag`。前端启动时先订阅事件，再读取初始快照。
 
 资料查询要求当前账号已登录。收到 `notloggedin`、`assertuserfailed` 或 `userinfo.anon: true` 时清理当前会话。`action-notallowed` 返回 `moegirl_permission_denied`。权限错误、超时和解析失败均保留当前会话。账号切换或退出后，旧任务在处理响应、重试或请求下一页前返回 `moegirl_session_changed`。
@@ -38,7 +38,7 @@
 
 - Cookie 经系统凭据存储（keyring）持久化。service 使用 Tauri 应用标识，正式版为 `com.bearbin.mgp-vn-tool`，entry 为 `moegirl-cookies`。萌百各子站点共用 Cookie 容器，`Domain=moegirl.org.cn` 的 Cookie 会携带到相应子域。
 - keyring 仅以紧凑格式持久化具有有效 `Max-Age` 或 `Expires` 的 SSO 登录 Cookie；会话 Cookie 和短期路由 Cookie 只在当前应用进程中保留。只有当前会话的 Cookie 会写入，旧会话收到的 `Set-Cookie` 只更新其自身容器。
-- 用户资料（用户组、权限、显示昵称）由 Rust 通过 Tauri Store 写入 `moegirl.json` 的 `profile` 记录，账号标识与资料保存在同一条记录中。匹配时优先使用账号 ID（`moegirlSSOUserID`），会话缺少 ID 时使用站点返回的规范用户名；没有账号标识的旧版资料按缓存未命中处理。
+- 用户资料（用户组、权限、显示昵称）由 Rust 通过 Tauri Store 写入 `moegirl.json` 的 `profile` 记录，账号标识与资料保存在同一条记录中。匹配时优先使用账号 ID（`moegirlSSOUserID`），会话缺少 ID 时使用站点返回的规范用户名；没有账号标识的旧版资料按缓存未命中处理，下次写入资料时会清除旧版独立键。
 - 启动或登录后缺少资料时异步补取；补取失败不影响使用，后端会在后续联网查询成功时再重试一次。
 
 ## 批量查询命令
