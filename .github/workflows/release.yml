@@ -39,10 +39,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: 'macos-latest' # macOS ARM64 架构
-            args: '--target aarch64-apple-darwin'
-          - platform: 'macos-latest' # macOS Intel 64位架构
-            args: '--target x86_64-apple-darwin'
+          - platform: 'macos-latest' # macOS Universal (ARM64 + Intel)
+            args: '--target universal-apple-darwin'
           - platform: 'ubuntu-22.04' # Ubuntu
             args: ''
           - platform: 'windows-latest' # Windows
