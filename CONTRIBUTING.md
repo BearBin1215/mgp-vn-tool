@@ -25,7 +25,7 @@
 
 1. 首先按照 [Tauri 官方文档](https://tauri.app/zh-cn/start/prerequisites)做好Rust、Microsoft C++ 生成工具等前置环境的准备。
 2. 安装 [node.js](https://nodejs.org/zh-cn) 20.19+/22.12+。
-3. 安装 [pnpm](https://pnpm.io/zh-CN/docs/installation) 作为包管理器。
+3. 安装 [pnpm](https://pnpm.io/zh/installation) 作为包管理器。
 
 推荐使用 [VS Code](https://code.visualstudio.com/) 作为编辑器，打开本工程后会提示安装 rust-analyzer、Tauri 等扩展。RustRover等其他编辑器/IDE请自行翻阅官方文档。
 
